@@ -2314,7 +2314,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType, UnionType
 from typing import Any, ClassVar, Self, get_args, get_origin, get_type_hints
 
-SCHEMA_VERSION = "1.5.0"
+SCHEMA_VERSION = "1.6.0"
 _VERSION_RE = re.compile(r"^(\d+)\.\d+\.\d+$")
 _MAJOR = SCHEMA_VERSION.split(".")[0]
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}")  # `new_run_id()`: a UUID4 in hex
@@ -2338,6 +2338,32 @@ class TrialStatus(StrEnum):
     FAILED = "failed"
     ERROR = "error"
     TIMEOUT = "timeout"
+
+
+class TerminationReason(StrEnum):
+    """Why a trial ended the way it did (ADR 0014). `NONE` is a normal end."""
+
+    NONE = "none"
+    RATE_LIMIT = "rate_limit"
+    PROVIDER_ERROR = "provider_error"
+    CONTAINER_START = "container_start"
+    GRADER_ERROR = "grader_error"
+    AGENT_TIMEOUT = "agent_timeout"
+    MALFORMED_OUTPUT = "malformed_output"
+    CONTEXT_OVERFLOW = "context_overflow"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    HARNESS_CRASH = "harness_crash"
+
+
+# Reasons that are the infrastructure's fault, not the agent's: such a trial is an ERROR and is not scored.
+INFRA_REASONS: frozenset[TerminationReason] = frozenset(
+    {
+        TerminationReason.RATE_LIMIT,
+        TerminationReason.PROVIDER_ERROR,
+        TerminationReason.CONTAINER_START,
+        TerminationReason.GRADER_ERROR,
+    }
+)
 
 
 # ---------------------------------------------------------------- helpers
@@ -2643,10 +2669,12 @@ class TrialResult(_Model):
     image_digest: str | None = None
     trace_id: str | None = None
     artifact_uri: str | None = None
+    termination_reason: TerminationReason | None = None  # None: not recorded
 
     DECODERS: ClassVar[Mapping[str, Callable[[Any], Any]]] = {
         "target": Target.from_dict,
         "status": TrialStatus,
+        "termination_reason": _optional(TerminationReason),
         "graders": _tuple_of(GraderResult.from_dict),
         "usage": Usage.from_dict,
         "started_at": _parse_datetime,
@@ -2663,6 +2691,11 @@ class TrialResult(_Model):
     @property
     def passed(self) -> bool:
         return self.status is TrialStatus.PASSED
+
+    @property
+    def scored(self) -> bool:
+        """Whether the trial counts in rates: an infrastructure error does not."""
+        return self.status is not TrialStatus.ERROR
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2818,7 +2851,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from hbench.core.models import CONSTRAINT_KEYS, SCHEMA_VERSION, CostSource, TrialStatus
+from hbench.core.models import CONSTRAINT_KEYS, SCHEMA_VERSION, CostSource, TerminationReason, TrialStatus
 
 _ID_BASE = "https://harness-bench.local/schema"
 _DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -2901,6 +2934,7 @@ TRIAL_SCHEMA: dict[str, Any] = {
             "image_digest": _NULLABLE_STRING,
             "trace_id": _NULLABLE_STRING,
             "artifact_uri": _NULLABLE_STRING,
+            "termination_reason": {"enum": [*(r.value for r in TerminationReason), None]},
         },
         [
             "schema_version",
@@ -3228,7 +3262,9 @@ from hbench.core.models import (
     Costs,
     describe_value,
     GraderResult,
+    INFRA_REASONS,
     Target,
+    TerminationReason,
     TrialResult,
     TrialStatus,
     Usage,
@@ -3254,10 +3290,23 @@ def _started_at(row: Mapping[str, Any]) -> datetime:
     return _EPOCH
 
 
-def _status(passed: bool, timed_out: bool) -> TrialStatus:
+def _status(passed: bool, timed_out: bool, reason: TerminationReason | None) -> TrialStatus:
     if passed:
         return TrialStatus.PASSED
+    if reason in INFRA_REASONS:
+        return TrialStatus.ERROR
     return TrialStatus.TIMEOUT if timed_out else TrialStatus.FAILED
+
+
+def _reason(row: Mapping[str, Any]) -> TerminationReason | None:
+    """The row's `termination_reason`, or None when absent (or null)."""
+    value = row.get("termination_reason")
+    if value is None:
+        return None
+    try:
+        return TerminationReason(value)
+    except ValueError as e:
+        raise ContractError(f"termination_reason: unknown value {describe_value(value)}") from e
 
 
 def _count(name: str, value: Any) -> int:
@@ -3288,6 +3337,7 @@ def trial_from_row(
 ) -> TrialResult:
     target = Target(harness=row["harness"], harness_version=harness_version, model=row["model"], params={})
     passed = bool(row["passed"])
+    reason = _reason(row)
     usage = Usage(
         input_tokens=_count("input_tokens", row["input"]),
         output_tokens=_count("output_tokens", row["output"]),
@@ -3308,7 +3358,7 @@ def trial_from_row(
         suite_version=suite_version,
         target=target,
         rep=row["rep"],
-        status=_status(passed, bool(row.get("agent_timed_out")) or test_timed_out),
+        status=_status(passed, bool(row.get("agent_timed_out")) or test_timed_out, reason),
         graders=tuple(graders)
         if graders is not None
         else (GraderResult(grader="test", grader_version="1", passed=passed, timed_out=test_timed_out),),
@@ -3319,6 +3369,7 @@ def trial_from_row(
         sandboxed=bool(row.get("sandboxed", False)),
         trace_id=row.get("run_tag"),
         artifact_uri=_artifact_uri(row.get("run_tag")),
+        termination_reason=reason,
     )
 
 
@@ -3356,6 +3407,8 @@ def row_from_trial(trial: TrialResult) -> dict[str, Any]:
     }
     if costs.gateway is not None:
         row["cost_litellm"] = costs.gateway
+    if trial.termination_reason is not None:
+        row["termination_reason"] = trial.termination_reason.value
     return row
 
 
@@ -3390,6 +3443,12 @@ def _sanitized(row: Mapping[str, Any], warn: Callable[[str], None] | None) -> di
             clean[key] = None
             if warn:
                 warn(f"warning: {_label(row)}: {key}: {e}; cost treated as unknown")
+    try:
+        _reason(row)
+    except ContractError as e:
+        clean["termination_reason"] = None
+        if warn:
+            warn(f"warning: {_label(row)}: {e}; termination reason treated as unknown")
     if row.get("tool_calls") is not None:
         try:
             _count("tool_calls", row["tool_calls"])
@@ -3420,12 +3479,17 @@ def trial_from_row_lenient(
 
 
 def trials_from_rows(rows: Iterable[Mapping[str, Any]], warn: Callable[[str], None] | None = None) -> list[TrialResult]:
-    """Trials for reporting over legacy rows. A hand-written row with rep 0 is read as rep 1."""
+    """Trials for reporting over legacy rows. A hand-written row with rep 0 is read as rep 1. When several rows
+    share a (task, harness, model, rep), the last one wins (a rerun replaces an infrastructure error); keys keep
+    the order of their first appearance."""
+    latest: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    for row in rows:
+        latest[(row["task"], row["harness"], row["model"], max(row["rep"], 1))] = row
     return [
         trial_from_row_lenient(
             {**row, "rep": max(row["rep"], 1)}, run_id=LEGACY_RUN_ID, suite_version="unknown", warn=warn
         )
-        for row in rows
+        for row in latest.values()
     ]
 ```
 
@@ -13584,9 +13648,11 @@ from hbench.core.models import (
     CostSource,
     GraderResult,
     Evidence,
+    INFRA_REASONS,
     RunInfo,
     Target,
     TargetDecision,
+    TerminationReason,
     TrialResult,
     TrialSpec,
     TrialStatus,
@@ -13921,7 +13987,7 @@ class ToolCallsTests(unittest.TestCase):
         self.assertEqual((loaded.usage.tool_calls, loaded.schema_version), (None, "1.0.0"))
 
     def test_the_current_contract_version_is_1_5_0(self) -> None:
-        self.assertEqual((SCHEMA_VERSION, trial().schema_version), ("1.5.0", "1.5.0"))
+        self.assertEqual((SCHEMA_VERSION, trial().schema_version), ("1.6.0", "1.6.0"))
 
     def test_a_1_4_0_trial_and_run_still_load(self) -> None:
         for obj in (trial(), run_info()):
@@ -14190,6 +14256,43 @@ class TrialSpecTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminationReasonTests(unittest.TestCase):
+    def test_termination_reason_round_trips(self) -> None:
+        t = trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        d = t.to_dict()
+        self.assertEqual(d["termination_reason"], "rate_limit")
+        self.assertEqual(TrialResult.from_dict(d), t)
+        del d["termination_reason"]
+        self.assertIsNone(TrialResult.from_dict(d).termination_reason)
+
+    def test_schema_version_is_1_6_0(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, "1.6.0")
+        d = trial().to_dict()
+        d["schema_version"] = "1.5.0"
+        self.assertEqual(TrialResult.from_dict(d).schema_version, "1.5.0")
+
+    def test_error_trial_is_not_scored(self) -> None:
+        for status, scored in (
+            (TrialStatus.ERROR, False),
+            (TrialStatus.PASSED, True),
+            (TrialStatus.FAILED, True),
+            (TrialStatus.TIMEOUT, True),
+        ):
+            with self.subTest(status=status):
+                self.assertIs(trial(status=status).scored, scored)
+
+    def test_infra_reasons(self) -> None:
+        self.assertEqual(
+            INFRA_REASONS,
+            {
+                TerminationReason.RATE_LIMIT,
+                TerminationReason.PROVIDER_ERROR,
+                TerminationReason.CONTAINER_START,
+                TerminationReason.GRADER_ERROR,
+            },
+        )
 ```
 
 `tests/test_core_schema.py`:
@@ -14294,10 +14397,10 @@ class ValidateContractTests(unittest.TestCase):
     def test_schema_document_holds_both_schemas_with_ids(self) -> None:
         doc = schema_document()
         self.assertEqual((doc["trial"], doc["run"], doc["trial_spec"]), (TRIAL_SCHEMA, RUN_SCHEMA, TRIAL_SPEC_SCHEMA))
-        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.5.0"))
-        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.5.0"))
-        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.5.0"))
-        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.5.0"))
+        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.6.0"))
+        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.6.0"))
+        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.6.0"))
+        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.6.0"))
         self.assertEqual(doc["target_decision"], TARGET_DECISION_SCHEMA)
 
     def test_a_target_decision_validates_and_a_forged_one_does_not(self) -> None:
@@ -14467,8 +14570,8 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
-from hbench.core.convert import trial_from_row, trial_from_row_lenient, trials_from_rows
-from hbench.core.models import ContractError, Costs, CostSource, RunInfo, TrialResult, TrialStatus
+from hbench.core.convert import row_from_trial, trial_from_row, trial_from_row_lenient, trials_from_rows
+from hbench.core.models import ContractError, Costs, CostSource, RunInfo, TerminationReason, TrialResult, TrialStatus
 from hbench.core.schema import RUN_SCHEMA, TRIAL_SCHEMA, validate
 from hbench.results import RunWriter, apply_gateway_costs
 from test_core_models import run_info, trial
@@ -15003,6 +15106,45 @@ class ReconcileContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminationReasonRowTests(unittest.TestCase):
+    def test_row_with_infra_reason_is_error(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, termination_reason="rate_limit")
+        t = convert(row)
+        self.assertEqual((t.status, t.termination_reason), (TrialStatus.ERROR, TerminationReason.RATE_LIMIT))
+
+    def test_row_without_reason_unchanged(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False)
+        self.assertEqual(convert(row).status, TrialStatus.FAILED)
+        self.assertIsNone(convert(row).termination_reason)
+        self.assertEqual(convert(dict(row, agent_timed_out=True)).status, TrialStatus.TIMEOUT)
+
+    def test_passed_row_is_never_an_error(self) -> None:
+        self.assertEqual(convert(dict(MINIMAL_ROW, termination_reason="rate_limit")).status, TrialStatus.PASSED)
+
+    def test_non_infra_reason_keeps_the_old_status(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, termination_reason="agent_timeout", agent_timed_out=True)
+        self.assertEqual(convert(row).status, TrialStatus.TIMEOUT)
+
+    def test_row_from_trial_writes_reason(self) -> None:
+        err = trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        self.assertEqual(row_from_trial(err)["termination_reason"], "rate_limit")
+        self.assertNotIn("termination_reason", row_from_trial(trial()))
+
+    def test_trials_from_rows_last_row_wins(self) -> None:
+        first = dict(MINIMAL_ROW, passed=False, termination_reason="rate_limit")
+        other = dict(MINIMAL_ROW, task="t2")
+        trials = trials_from_rows([first, other, dict(MINIMAL_ROW)])
+        self.assertEqual(
+            [(t.task_id, t.status) for t in trials], [("t1", TrialStatus.PASSED), ("t2", TrialStatus.PASSED)]
+        )
+
+    def test_unknown_reason_is_dropped_by_the_lenient_path(self) -> None:
+        warnings: list[str] = []
+        t = trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")], warn=warnings.append)[0]
+        self.assertEqual((t.status, t.termination_reason, len(warnings)), (TrialStatus.PASSED, None, 1))
+        self.assertIsNone(trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")])[0].termination_reason)
 ```
 
 `tests/test_stats.py`:
@@ -20437,7 +20579,7 @@ class FakeDockerRunTests(RunTestCase):
                 trial["image_digest"],
                 trial["schema_version"],
             ),
-            (f"docker:{IMAGE}", True, "1.5.0", f"sha256:{DIGEST}", "1.5.0"),
+            (f"docker:{IMAGE}", True, "1.6.0", f"sha256:{DIGEST}", "1.6.0"),
         )
 
     def test_a_container_that_outlives_the_timeout_is_removed_before_the_next_step(self) -> None:

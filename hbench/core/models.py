@@ -15,7 +15,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType, UnionType
 from typing import Any, ClassVar, Self, get_args, get_origin, get_type_hints
 
-SCHEMA_VERSION = "1.5.0"
+SCHEMA_VERSION = "1.6.0"
 _VERSION_RE = re.compile(r"^(\d+)\.\d+\.\d+$")
 _MAJOR = SCHEMA_VERSION.split(".")[0]
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}")  # `new_run_id()`: a UUID4 in hex
@@ -39,6 +39,32 @@ class TrialStatus(StrEnum):
     FAILED = "failed"
     ERROR = "error"
     TIMEOUT = "timeout"
+
+
+class TerminationReason(StrEnum):
+    """Why a trial ended the way it did (ADR 0014). `NONE` is a normal end."""
+
+    NONE = "none"
+    RATE_LIMIT = "rate_limit"
+    PROVIDER_ERROR = "provider_error"
+    CONTAINER_START = "container_start"
+    GRADER_ERROR = "grader_error"
+    AGENT_TIMEOUT = "agent_timeout"
+    MALFORMED_OUTPUT = "malformed_output"
+    CONTEXT_OVERFLOW = "context_overflow"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    HARNESS_CRASH = "harness_crash"
+
+
+# Reasons that are the infrastructure's fault, not the agent's: such a trial is an ERROR and is not scored.
+INFRA_REASONS: frozenset[TerminationReason] = frozenset(
+    {
+        TerminationReason.RATE_LIMIT,
+        TerminationReason.PROVIDER_ERROR,
+        TerminationReason.CONTAINER_START,
+        TerminationReason.GRADER_ERROR,
+    }
+)
 
 
 # ---------------------------------------------------------------- helpers
@@ -344,10 +370,12 @@ class TrialResult(_Model):
     image_digest: str | None = None
     trace_id: str | None = None
     artifact_uri: str | None = None
+    termination_reason: TerminationReason | None = None  # None: not recorded
 
     DECODERS: ClassVar[Mapping[str, Callable[[Any], Any]]] = {
         "target": Target.from_dict,
         "status": TrialStatus,
+        "termination_reason": _optional(TerminationReason),
         "graders": _tuple_of(GraderResult.from_dict),
         "usage": Usage.from_dict,
         "started_at": _parse_datetime,
@@ -364,6 +392,11 @@ class TrialResult(_Model):
     @property
     def passed(self) -> bool:
         return self.status is TrialStatus.PASSED
+
+    @property
+    def scored(self) -> bool:
+        """Whether the trial counts in rates: an infrastructure error does not."""
+        return self.status is not TrialStatus.ERROR
 
 
 @dataclass(frozen=True, kw_only=True)

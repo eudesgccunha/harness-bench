@@ -97,10 +97,10 @@ class ValidateContractTests(unittest.TestCase):
     def test_schema_document_holds_both_schemas_with_ids(self) -> None:
         doc = schema_document()
         self.assertEqual((doc["trial"], doc["run"], doc["trial_spec"]), (TRIAL_SCHEMA, RUN_SCHEMA, TRIAL_SPEC_SCHEMA))
-        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.5.0"))
-        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.5.0"))
-        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.5.0"))
-        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.5.0"))
+        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.6.0"))
+        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.6.0"))
+        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.6.0"))
+        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.6.0"))
         self.assertEqual(doc["target_decision"], TARGET_DECISION_SCHEMA)
 
     def test_a_target_decision_validates_and_a_forged_one_does_not(self) -> None:

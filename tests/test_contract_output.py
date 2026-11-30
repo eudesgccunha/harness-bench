@@ -12,8 +12,8 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
-from hbench.core.convert import trial_from_row, trial_from_row_lenient, trials_from_rows
-from hbench.core.models import ContractError, Costs, CostSource, RunInfo, TrialResult, TrialStatus
+from hbench.core.convert import row_from_trial, trial_from_row, trial_from_row_lenient, trials_from_rows
+from hbench.core.models import ContractError, Costs, CostSource, RunInfo, TerminationReason, TrialResult, TrialStatus
 from hbench.core.schema import RUN_SCHEMA, TRIAL_SCHEMA, validate
 from hbench.results import RunWriter, apply_gateway_costs
 from test_core_models import run_info, trial
@@ -548,3 +548,42 @@ class ReconcileContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminationReasonRowTests(unittest.TestCase):
+    def test_row_with_infra_reason_is_error(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, termination_reason="rate_limit")
+        t = convert(row)
+        self.assertEqual((t.status, t.termination_reason), (TrialStatus.ERROR, TerminationReason.RATE_LIMIT))
+
+    def test_row_without_reason_unchanged(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False)
+        self.assertEqual(convert(row).status, TrialStatus.FAILED)
+        self.assertIsNone(convert(row).termination_reason)
+        self.assertEqual(convert(dict(row, agent_timed_out=True)).status, TrialStatus.TIMEOUT)
+
+    def test_passed_row_is_never_an_error(self) -> None:
+        self.assertEqual(convert(dict(MINIMAL_ROW, termination_reason="rate_limit")).status, TrialStatus.PASSED)
+
+    def test_non_infra_reason_keeps_the_old_status(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, termination_reason="agent_timeout", agent_timed_out=True)
+        self.assertEqual(convert(row).status, TrialStatus.TIMEOUT)
+
+    def test_row_from_trial_writes_reason(self) -> None:
+        err = trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        self.assertEqual(row_from_trial(err)["termination_reason"], "rate_limit")
+        self.assertNotIn("termination_reason", row_from_trial(trial()))
+
+    def test_trials_from_rows_last_row_wins(self) -> None:
+        first = dict(MINIMAL_ROW, passed=False, termination_reason="rate_limit")
+        other = dict(MINIMAL_ROW, task="t2")
+        trials = trials_from_rows([first, other, dict(MINIMAL_ROW)])
+        self.assertEqual(
+            [(t.task_id, t.status) for t in trials], [("t1", TrialStatus.PASSED), ("t2", TrialStatus.PASSED)]
+        )
+
+    def test_unknown_reason_is_dropped_by_the_lenient_path(self) -> None:
+        warnings: list[str] = []
+        t = trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")], warn=warnings.append)[0]
+        self.assertEqual((t.status, t.termination_reason, len(warnings)), (TrialStatus.PASSED, None, 1))
+        self.assertIsNone(trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")])[0].termination_reason)

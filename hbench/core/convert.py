@@ -16,7 +16,9 @@ from hbench.core.models import (
     Costs,
     describe_value,
     GraderResult,
+    INFRA_REASONS,
     Target,
+    TerminationReason,
     TrialResult,
     TrialStatus,
     Usage,
@@ -42,10 +44,23 @@ def _started_at(row: Mapping[str, Any]) -> datetime:
     return _EPOCH
 
 
-def _status(passed: bool, timed_out: bool) -> TrialStatus:
+def _status(passed: bool, timed_out: bool, reason: TerminationReason | None) -> TrialStatus:
     if passed:
         return TrialStatus.PASSED
+    if reason in INFRA_REASONS:
+        return TrialStatus.ERROR
     return TrialStatus.TIMEOUT if timed_out else TrialStatus.FAILED
+
+
+def _reason(row: Mapping[str, Any]) -> TerminationReason | None:
+    """The row's `termination_reason`, or None when absent (or null)."""
+    value = row.get("termination_reason")
+    if value is None:
+        return None
+    try:
+        return TerminationReason(value)
+    except ValueError as e:
+        raise ContractError(f"termination_reason: unknown value {describe_value(value)}") from e
 
 
 def _count(name: str, value: Any) -> int:
@@ -76,6 +91,7 @@ def trial_from_row(
 ) -> TrialResult:
     target = Target(harness=row["harness"], harness_version=harness_version, model=row["model"], params={})
     passed = bool(row["passed"])
+    reason = _reason(row)
     usage = Usage(
         input_tokens=_count("input_tokens", row["input"]),
         output_tokens=_count("output_tokens", row["output"]),
@@ -96,7 +112,7 @@ def trial_from_row(
         suite_version=suite_version,
         target=target,
         rep=row["rep"],
-        status=_status(passed, bool(row.get("agent_timed_out")) or test_timed_out),
+        status=_status(passed, bool(row.get("agent_timed_out")) or test_timed_out, reason),
         graders=tuple(graders)
         if graders is not None
         else (GraderResult(grader="test", grader_version="1", passed=passed, timed_out=test_timed_out),),
@@ -107,6 +123,7 @@ def trial_from_row(
         sandboxed=bool(row.get("sandboxed", False)),
         trace_id=row.get("run_tag"),
         artifact_uri=_artifact_uri(row.get("run_tag")),
+        termination_reason=reason,
     )
 
 
@@ -144,6 +161,8 @@ def row_from_trial(trial: TrialResult) -> dict[str, Any]:
     }
     if costs.gateway is not None:
         row["cost_litellm"] = costs.gateway
+    if trial.termination_reason is not None:
+        row["termination_reason"] = trial.termination_reason.value
     return row
 
 
@@ -178,6 +197,12 @@ def _sanitized(row: Mapping[str, Any], warn: Callable[[str], None] | None) -> di
             clean[key] = None
             if warn:
                 warn(f"warning: {_label(row)}: {key}: {e}; cost treated as unknown")
+    try:
+        _reason(row)
+    except ContractError as e:
+        clean["termination_reason"] = None
+        if warn:
+            warn(f"warning: {_label(row)}: {e}; termination reason treated as unknown")
     if row.get("tool_calls") is not None:
         try:
             _count("tool_calls", row["tool_calls"])
@@ -208,10 +233,15 @@ def trial_from_row_lenient(
 
 
 def trials_from_rows(rows: Iterable[Mapping[str, Any]], warn: Callable[[str], None] | None = None) -> list[TrialResult]:
-    """Trials for reporting over legacy rows. A hand-written row with rep 0 is read as rep 1."""
+    """Trials for reporting over legacy rows. A hand-written row with rep 0 is read as rep 1. When several rows
+    share a (task, harness, model, rep), the last one wins (a rerun replaces an infrastructure error); keys keep
+    the order of their first appearance."""
+    latest: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    for row in rows:
+        latest[(row["task"], row["harness"], row["model"], max(row["rep"], 1))] = row
     return [
         trial_from_row_lenient(
             {**row, "rep": max(row["rep"], 1)}, run_id=LEGACY_RUN_ID, suite_version="unknown", warn=warn
         )
-        for row in rows
+        for row in latest.values()
     ]

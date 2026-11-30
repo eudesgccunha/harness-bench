@@ -20,9 +20,11 @@ from hbench.core.models import (
     CostSource,
     GraderResult,
     Evidence,
+    INFRA_REASONS,
     RunInfo,
     Target,
     TargetDecision,
+    TerminationReason,
     TrialResult,
     TrialSpec,
     TrialStatus,
@@ -357,7 +359,7 @@ class ToolCallsTests(unittest.TestCase):
         self.assertEqual((loaded.usage.tool_calls, loaded.schema_version), (None, "1.0.0"))
 
     def test_the_current_contract_version_is_1_5_0(self) -> None:
-        self.assertEqual((SCHEMA_VERSION, trial().schema_version), ("1.5.0", "1.5.0"))
+        self.assertEqual((SCHEMA_VERSION, trial().schema_version), ("1.6.0", "1.6.0"))
 
     def test_a_1_4_0_trial_and_run_still_load(self) -> None:
         for obj in (trial(), run_info()):
@@ -626,3 +628,40 @@ class TrialSpecTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminationReasonTests(unittest.TestCase):
+    def test_termination_reason_round_trips(self) -> None:
+        t = trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        d = t.to_dict()
+        self.assertEqual(d["termination_reason"], "rate_limit")
+        self.assertEqual(TrialResult.from_dict(d), t)
+        del d["termination_reason"]
+        self.assertIsNone(TrialResult.from_dict(d).termination_reason)
+
+    def test_schema_version_is_1_6_0(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, "1.6.0")
+        d = trial().to_dict()
+        d["schema_version"] = "1.5.0"
+        self.assertEqual(TrialResult.from_dict(d).schema_version, "1.5.0")
+
+    def test_error_trial_is_not_scored(self) -> None:
+        for status, scored in (
+            (TrialStatus.ERROR, False),
+            (TrialStatus.PASSED, True),
+            (TrialStatus.FAILED, True),
+            (TrialStatus.TIMEOUT, True),
+        ):
+            with self.subTest(status=status):
+                self.assertIs(trial(status=status).scored, scored)
+
+    def test_infra_reasons(self) -> None:
+        self.assertEqual(
+            INFRA_REASONS,
+            {
+                TerminationReason.RATE_LIMIT,
+                TerminationReason.PROVIDER_ERROR,
+                TerminationReason.CONTAINER_START,
+                TerminationReason.GRADER_ERROR,
+            },
+        )
