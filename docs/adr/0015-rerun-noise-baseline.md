@@ -22,12 +22,14 @@ The gap was 3.0 points, so a harness difference alone proved little.
    both, where one passes and the other fails.
 3. **Report.** `report` adds a `Noise` column with `rerun_disagreement` per target, at the end
    of the main table and of `summary.csv`, as in ADR 0006 item 13.
-4. **Compare and recommend.** Both print `cross_disagreement` next to the larger
-   `rerun_disagreement` of the two targets. When the cross value is less than
-   `--noise-margin` percentage points above that rerun value, the text says the difference is
-   within rerun noise, and `recommend` does not name a clear winner, through the same path as
-   the existing "the pick is not clearly better" warning. The default margin is 3 and is a
-   command option, not a constant in the code.
+4. **Compare and recommend.** `compare` prints, for each target present in both runs whose
+   cross value is less than `--noise-margin` percentage points above the larger rerun value
+   of the two runs, a note line
+   `- {name}: difference within rerun noise (cross X%, rerun Y%)`. `recommend` does not name a
+   clear winner when the pick is within that margin of another eligible target, through the
+   same path as the existing "the pick is not clearly better" warning; that warning names the
+   targets and prints no numbers. The default margin is 3 and is a command option, not a
+   constant in the code.
 5. **Minimum data.** With fewer than 2 reps per task, or fewer than 20 tasks with a valid
    pair, `Noise` is unknown: the table shows `-` and the data field is `None`, never `0`. The
    noise warning does not fire.

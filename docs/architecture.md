@@ -43,7 +43,7 @@ This table maps the code as it was at `e44c25c`. The test suite and tooling adde
    (`**usage`). No `schema_version`, no `run_id`, no harness or image version.
 3. **No error status.** An agent crash (`agent_rc != 0`) or timeout is only visible in
    extra fields; `passed` is the only verdict, so infrastructure errors count as agent
-   failures.
+   failures. (Fixed: see "Error status, retry and noise" below.)
 4. **`reconcile` rewrites results in place.** It loads every row, adds `cost_litellm*`
    fields and rewrites `results.jsonl`, then calls `cmd_report`.
 5. **Stats and rendering are mixed.** `cmd_report` computes the table, writes CSV and
@@ -83,8 +83,7 @@ Output per `run`: the legacy `results.jsonl` is still appended (resume, `reconci
 folders depend on it), and each invocation also writes `<run_id>/run.json` and
 `<run_id>/trials.jsonl`. Trials hold references only (`artifact_uri` is `logs/<tag>`).
 
-Couplings 2 (implicit row schema), 3 (status, partly: `timeout` exists, `error` has no
-producer yet), 5 (report mixed with stats) and 6 (wrapper depends on internals) are addressed.
+Couplings 2 (implicit row schema), 3 (status; `error` got its producer in Phase A), 5 (report mixed with stats) and 6 (wrapper depends on internals) are addressed.
 `cmd_run` still does everything else; it is split in later phases.
 
 ## Phase 3: runners, graders and plugins
@@ -155,8 +154,8 @@ a sink only receives the contract objects, so it cannot leak content, and a sink
 |---|---|
 | `hbench/sinks/base.py` | The `Sink` protocol (`open`, `write`, `close`) and `SinkError`. |
 | `hbench/sinks/__init__.py` | `sinks_for(cfg, base)`: the built-in type of each `sinks` entry, else a plugin of `harness_bench.sinks`; `sink_secret_vars` (the `${VAR}` of the `otlp` headers, secrets that never reach an agent). |
-| `hbench/sinks/sqlite.py` | `SqliteSink`: tables from `docs/sql/schema.sql`, parameterized upserts by `run_id` and `trial_id`; unknown values are NULL. |
-| `hbench/sinks/otlp.py` | `OtlpSink`: OTLP/JSON spans (trace id = `run_id`, run span id from `sha256("run:" + run_id)`, trial span id = `trial_id`) in `<run_dir>/traces.otlp.jsonl`, each span id once, and a `POST <endpoint>/v1/traces` when `endpoint` is set. |
+| `hbench/sinks/sqlite.py` | `SqliteSink`: tables from `docs/sql/schema.sql`, parameterized upserts by `run_id` and `trial_id`, so a rerun `error` trial is replaced by its latest record; unknown values (and an unset `termination_reason`) are NULL. A database made before the `termination_reason` column gets it with `ALTER TABLE` when opened. |
+| `hbench/sinks/otlp.py` | `OtlpSink`: OTLP/JSON spans (trace id = `run_id`, run span id from `sha256("run:" + run_id)`, trial span id = `trial_id`) in `<run_dir>/traces.otlp.jsonl` (a span id once, unless the stored span is an `error` trial that was rerun: the file then also holds the newer span and a reader takes the last line per id; the attribute `eval.termination_reason` is set only when the trial has one), and a `POST <endpoint>/v1/traces` when `endpoint` is set. |
 | `hbench/sinks/feed.py` | `SinkFeed`: sends the run and each trial to every sink; a sink that raises is warned about once and dropped for the run. |
 | `hbench/net.py` | The URL rule (`url_allowed`), `NoRedirect` and `post_bounded` (total deadline, 1 MB reply cap). |
 | `hbench/results.py` | `read_run`: a run as it is on disk, without changing a file (what `export` replays). |
@@ -195,3 +194,14 @@ Decisions: [ADR 0013](adr/0013-compare-recommend-gate-import.md). Everything rea
 | `adapters/github-actions/regression-gate.yml` | Example CI job over `gate`. |
 
 The guide is [`from-benchmark-to-decision.md`](from-benchmark-to-decision.md). Plan: [`superpowers/plans/2026-11-25-phase-9-decision.md`](superpowers/plans/2026-11-25-phase-9-decision.md).
+
+## Phase A: error status, retry and noise
+
+Decisions: [ADR 0014](adr/0014-termination-reason-and-error-status.md) and [ADR 0015](adr/0015-rerun-noise-baseline.md).
+A trial that fails for infrastructure reasons (rate limit, provider error, container start, grader or judge failure)
+has the status `error` and a `termination_reason` (contract 1.6.0). The engine retries it up to 2 times; an `error`
+trial that is still there is kept out of the ranking, and its cost is shown apart as wasted cost. `run --resume` runs
+the `error` trials again and appends the new record to `trials.jsonl` with the same `trial_id`: the last line of an id
+is the trial. The report adds a `Noise` column (`rerun_disagreement`), and `compare` and `recommend` say when a
+difference is within rerun noise (`--noise-margin`, default 3 points). The sinks carry `termination_reason` too, and
+both end up with the latest record of a rerun trial.

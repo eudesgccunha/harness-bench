@@ -119,7 +119,7 @@ Measure whether a skill or an `AGENTS.md` block changes solve rate and cost, wit
 
 ## Backlog from MultiVerse (arXiv 2611.37957)
 
-Phase A is decided in [ADR 0014](adr/0014-termination-reason-and-error-status.md) and [ADR 0015](adr/0015-rerun-noise-baseline.md). Phase B has no ADR yet; each item needs one before code.
+Phase A is done: the `error` status with retry and `termination_reason` ([ADR 0014](adr/0014-termination-reason-and-error-status.md)), and the rerun noise baseline with the `Noise` column and `--noise-margin` ([ADR 0015](adr/0015-rerun-noise-baseline.md)). Phase B has no ADR yet; each item needs one before code.
 
 - Adapter contract test in `doctor`: unique tool-call ids, parallel calls kept, compaction keeps reasoning. The paper found eight integration bugs that scored as model failures.
 - One cap of model calls per trial, equal across harnesses, counting the harness's own compaction calls.
