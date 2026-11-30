@@ -36,9 +36,11 @@ def _finite(value: float | None) -> float | None:
 def null_harnesses(trials: Sequence[TrialResult]) -> frozenset[str]:
     """The harnesses that are a negative control, found from what the `null` parser records: every trial parsed with
     zero tokens, a real 0.0 reported cost and a real 0 tool calls. No real agent looks like that, and the run data
-    does not name the control (the config does)."""
+    does not name the control (the config does). `error` trials say nothing about the harness and are skipped."""
     by_harness: dict[str, list[bool]] = {}
     for t in trials:
+        if not t.scored:
+            continue
         u = t.usage
         silent = u.parsed and u.total_tokens == 0 and u.tool_calls == 0 and u.costs.harness == 0.0
         by_harness.setdefault(t.target.harness, []).append(silent)
@@ -323,7 +325,7 @@ def gate(
 ) -> GateResult:
     """The CI gate: the pass rate of one target over the trials of `suite` must reach `min_pass_rate`. It fails
     closed: an unfinished run, a target that is not in the run and no trial of the suite for it are all failures.
-    `error` and `timeout` trials count as failed."""
+    `timeout` counts as failed; `error` fails the gate."""
     if not 0 <= min_pass_rate <= 1:
         raise ValueError(f"min_pass_rate must be in [0, 1], got {min_pass_rate}")
     who = _name(harness, model)
@@ -338,6 +340,9 @@ def gate(
     ]
     if not mine:
         return GateResult(ok=False, message=f"no trial of suite '{suite}' for {who} in run {info.run_id}")
+    errors = sum(not t.scored for t in mine)
+    if errors:
+        return GateResult(ok=False, message=f"{who} has {errors} error trial(s) left after retries on suite '{suite}'")
     solved = sum(t.passed for t in mine)
     rate = solved / len(mine)
     low, high = wilson_interval(solved, len(mine))
@@ -428,7 +433,7 @@ def _delta(a: float | None, b: float | None) -> float | None:
 
 
 def _outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tuple[str, int], bool]:
-    return {(t.task_id, t.rep): t.passed for t in trials if (t.target.harness, t.target.model) == pair}
+    return {(t.task_id, t.rep): t.passed for t in trials if t.scored and (t.target.harness, t.target.model) == pair}
 
 
 def _lost_tasks(out_a: Mapping[tuple[str, int], bool], out_b: Mapping[tuple[str, int], bool]) -> list[str]:
@@ -453,7 +458,7 @@ def _null_in_both(trials_a: Sequence[TrialResult], trials_b: Sequence[TrialResul
 def compare(a: Run, b: Run, cost_source: str, alpha: float = 0.05) -> Comparison:
     """Compare run `a` (the baseline) with run `b`. A target in both runs regressed when, over the `(task, rep)` pairs
     present in both, it passed in A and failed in B more often than the reverse (`b > c`) and the exact McNemar test
-    gives `p < alpha`. An `error` or `timeout` trial counts as failed.
+    gives `p < alpha`. A `timeout` trial counts as failed; an `error` trial is not scored and leaves the pair.
     Null-control pairs are listed apart from the ranking but still checked for regressions."""
     if not 0 < alpha < 1:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")

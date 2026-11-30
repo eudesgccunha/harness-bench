@@ -2,6 +2,7 @@
 
 import csv
 import math
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -77,6 +78,7 @@ def _pair_entry(
     trials: Sequence[TrialResult],
     source: CostSource | None,
     *,
+    errored: Sequence[TrialResult] = (),
     null: bool,
     target_ci_width: float,
 ) -> dict[str, Any]:
@@ -95,6 +97,7 @@ def _pair_entry(
     k = min(runs for runs, _ in counts)
     pass_low, pass_high = wilson_interval(solved, n)
     cost_ci = _cost_interval(harness, model, trials, costs)
+    wasted = [t.usage.costs.pick(source)[0] for t in errored]
     return {
         "harness": harness,
         "model": model,
@@ -126,6 +129,8 @@ def _pair_entry(
         "null_control": null,
         "tool_calls_per_run": tool_calls / n if tool_calls is not None else None,
         "tool_calls_per_solved": (tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
+        "errors": len(errored),
+        "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
     }
 
 
@@ -156,15 +161,22 @@ def aggregate(
 
     Besides the cost and token figures, each entry carries the uncertainty of its pass rate and cost, ties,
     the Pareto frontier and the repetitions needed for a pass-rate interval of at most `target_ci_width`.
+    `error` trials (infrastructure failures) are not scored: they leave every rate and cost figure and are only
+    counted in `errors`, with their cost in `wasted_cost` (0.0 when none, unknown when any of them has no cost).
+    A pair with no scored trial has no entry (see `unscored_pairs`).
     """
     if cost_source not in _SOURCE_BY_NAME:
         raise ValueError(f"unknown cost source {cost_source!r}: use one of {', '.join(COST_SOURCES)}")
     source = _SOURCE_BY_NAME[cost_source]
     groups: dict[tuple[str, str], list[TrialResult]] = {}
+    errored: dict[tuple[str, str], list[TrialResult]] = {}
     for t in trials:
-        groups.setdefault((t.target.harness, t.target.model), []).append(t)
+        by_scoring = groups if t.scored else errored
+        by_scoring.setdefault((t.target.harness, t.target.model), []).append(t)
     table = [
-        _pair_entry(h, m, ts, source, null=h in null_harnesses, target_ci_width=target_ci_width)
+        _pair_entry(
+            h, m, ts, source, errored=errored.get((h, m), ()), null=h in null_harnesses, target_ci_width=target_ci_width
+        )
         for (h, m), ts in groups.items()
     ]
 
@@ -177,7 +189,17 @@ def aggregate(
     return table
 
 
+def unscored_pairs(trials: Sequence[TrialResult]) -> list[tuple[str, str, int]]:
+    """`(harness, model, error_count)` of the pairs whose every trial is an `error`: they have no table entry."""
+    scored = {(t.target.harness, t.target.model) for t in trials if t.scored}
+    errors = Counter((t.target.harness, t.target.model) for t in trials if not t.scored)
+    return sorted((h, m, n) for (h, m), n in errors.items() if (h, m) not in scored)
+
+
 def write_csv(table: Sequence[Mapping[str, Any]], path: Path) -> None:
+    if not table:  # every trial was an error: nothing to rank
+        path.write_text("")
+        return
     with path.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(table[0].keys()))
         w.writeheader()
@@ -188,9 +210,9 @@ _HEAD = (
     "| # | Harness | Model | Solved | Pass rate | Cost/solved | Cost/run "
     "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) "
     "| Cost source | Pass 95% CI | pass@k | pass^k | Cost/solved 95% CI | Tie | Pareto "
-    "| Tool calls/run | Tool calls/solved |"
+    "| Tool calls/run | Tool calls/solved | Errors | Wasted cost |"
 )
-_COLUMNS = 22
+_COLUMNS = 24
 
 
 def _range(low: float | None, high: float | None, fmt: Callable[[float], str], unit: str = "") -> str:
@@ -208,7 +230,8 @@ def _table_line(i: int, t: Mapping[str, Any]) -> str:
         f"| {t['pass_at_k']:.0%} (k={t['k']}) | {t['pass_hat_k']:.0%} (k={t['k']}) "
         f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
         f"| {'' if t['tie_with'] is None else f'={t["tie_with"]}'} | {'yes' if t['pareto'] else ''} "
-        f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} |"
+        f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} "
+        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} |"
     )
 
 
@@ -263,9 +286,11 @@ def _real_trials(trials: Sequence[TrialResult], null_harnesses: Collection[str])
 
 
 def task_discrimination(trials: Sequence[TrialResult]) -> tuple[list[str], list[str]]:
-    """Task ids solved in every run (saturated) and in none (unsolved), over `trials`."""
+    """Task ids solved in every run (saturated) and in none (unsolved), over the scored `trials`."""
     outcomes: dict[str, list[bool]] = {}
     for t in trials:
+        if not t.scored:
+            continue
         outcomes.setdefault(t.task_id, []).append(t.passed)
     saturated = sorted(task for task, o in outcomes.items() if all(o))
     unsolved = sorted(task for task, o in outcomes.items() if not any(o))
@@ -290,7 +315,7 @@ def _discrimination_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[T
 
 
 def _outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tuple[str, int], bool]:
-    return {(t.task_id, t.rep): t.passed for t in trials if (t.target.harness, t.target.model) == pair}
+    return {(t.task_id, t.rep): t.passed for t in trials if t.scored and (t.target.harness, t.target.model) == pair}
 
 
 def _paired_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
@@ -444,6 +469,13 @@ def _judge_lines(judged: Sequence[TrialResult], calibration: Calibration | None)
     return lines
 
 
+def _no_scored_lines(trials: Sequence[TrialResult]) -> list[str]:
+    pairs = unscored_pairs(trials)
+    if not pairs:
+        return []
+    return ["", "## No scored trials", ""] + [f"- {h}/{m}: {n} error trial(s)" for h, m, n in pairs]
+
+
 def render_markdown(
     table: Sequence[Mapping[str, Any]],
     trials: Sequence[TrialResult],
@@ -471,6 +503,8 @@ def render_markdown(
         "|" + "---|" * _COLUMNS,
     ]
     lines += [_table_line(i, t) for i, t in enumerate(table, 1)]
+    unscored = _no_scored_lines(trials)
+    trials = [t for t in trials if t.scored]
     bad = [t for t in table if t["parse_failures"]]
     if bad:
         lines += [
@@ -488,4 +522,5 @@ def render_markdown(
     lines += _per_task_lines(table, trials)
     lines += _suite_kind_lines(table, trials, suite_kinds or {})
     lines += _judge_lines(judged, calibration)
+    lines += unscored
     return "\n".join(lines) + "\n"

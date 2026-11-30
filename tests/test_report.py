@@ -10,10 +10,19 @@ from typing import Any
 import fixtures
 from hbench.core.convert import trials_from_rows
 from hbench.calibration import Calibration
-from hbench.core.models import GraderResult
-from hbench.report import aggregate, fmt_int, fmt_money, fmt_tool_calls, render_markdown, write_csv
+from hbench.core.models import Costs, GraderResult, TrialStatus
+from hbench.report import (
+    aggregate,
+    task_discrimination,
+    fmt_int,
+    fmt_money,
+    fmt_tool_calls,
+    render_markdown,
+    unscored_pairs,
+    write_csv,
+)
 from hbench.stats import pass_at_k, pass_hat_k, reps_for_ci_width, wilson_interval
-from test_core_models import trial
+from test_core_models import target, trial, usage
 from test_golden import GOLDEN, mask_summary
 
 NOW = datetime(2026, 11, 24, 12, 30)
@@ -389,18 +398,18 @@ class ToolCallStatisticsTests(unittest.TestCase):
 
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
-        self.assertEqual(list(entry)[-2:], ["tool_calls_per_run", "tool_calls_per_solved"])
+        self.assertEqual(list(entry)[-4:], ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost"])
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
         known = render(self.trials(2, 4))
         unknown = render(self.trials(None))
-        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved |", known)
-        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \|\n")
-        self.assertRegex(unknown, r"\| n/a \| n/a \|\n\n")
+        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved | Errors | Wasted cost |", known)
+        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \| 0 \| \$0\.0000 \|\n")
+        self.assertRegex(unknown, r"\| n/a \| n/a \| 0 \| \$0\.0000 \|\n\n")
 
     def test_nothing_solved_renders_inf_and_not_n_a_in_the_table(self) -> None:
         table = render(self.trials(3, passed=(False,)))
-        self.assertRegex(table, r"\| 3\.0 \| inf \|\n")
+        self.assertRegex(table, r"\| 3\.0 \| inf \| 0 \| \$0\.0000 \|\n")
 
     def test_formatting(self) -> None:
         self.assertEqual([fmt_tool_calls(v) for v in (None, math.inf, 0.0, 2.55)], ["n/a", "inf", "0.0", "2.5"])
@@ -463,6 +472,62 @@ class WriteCsvTests(unittest.TestCase):
         path: Path = fixtures.tmpdir(self) / "s.csv"
         write_csv(aggregate(trials_from_rows([fixtures.run_row()]), "auto"), path)
         self.assertEqual(len(path.read_text().splitlines()), 2)
+
+
+class ErrorTrialTests(unittest.TestCase):
+    @staticmethod
+    def make(statuses: list[TrialStatus], costs: list[float | None] | None = None, harness: str = "h") -> list[Any]:
+        costs = costs if costs is not None else [0.1] * len(statuses)
+        return [
+            trial(
+                target=target(harness=harness, model="m"),
+                task_id="t1",
+                rep=i,
+                status=status,
+                usage=usage(costs=Costs() if c is None else Costs(price_table=c)),
+            )
+            for i, (status, c) in enumerate(zip(statuses, costs, strict=True), 1)
+        ]
+
+    def test_error_trials_leave_pass_rate(self) -> None:
+        s = TrialStatus
+        trials = self.make([s.PASSED] * 3 + [s.FAILED] + [s.ERROR] * 2)
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual((entry["runs"], entry["solved"], entry["pass_rate"], entry["errors"]), (4, 3, 0.75, 2))
+        self.assertAlmostEqual(entry["cost_total"], 0.4)
+
+    def test_wasted_cost_sums_error_cost(self) -> None:
+        s = TrialStatus
+        (entry,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, 0.05]), "auto")
+        self.assertAlmostEqual(entry["wasted_cost"], 0.15)
+        (unknown,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, None]), "auto")
+        self.assertIsNone(unknown["wasted_cost"])
+        (clean,) = aggregate(self.make([s.PASSED]), "auto")
+        self.assertEqual((clean["errors"], clean["wasted_cost"]), (0, 0.0))
+
+    def test_all_error_pair_is_listed_apart(self) -> None:
+        s = TrialStatus
+        trials = self.make([s.ERROR, s.ERROR]) + self.make([s.PASSED], harness="ok")
+        self.assertEqual([e["harness"] for e in aggregate(trials, "auto")], ["ok"])
+        self.assertEqual(unscored_pairs(trials), [("h", "m", 2)])
+        md = render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
+        self.assertIn("## No scored trials", md)
+        self.assertIn("- h/m: 2 error trial(s)", md)
+        self.assertNotIn("## No scored trials", render(self.make([s.PASSED])))
+
+    def test_error_trials_do_not_unsolve_a_task(self) -> None:
+        s = TrialStatus
+        self.assertEqual(task_discrimination(self.make([s.PASSED, s.ERROR])), (["t1"], []))
+
+    def test_csv_of_an_empty_table_is_empty(self) -> None:
+        path: Path = fixtures.tmpdir(self) / "s.csv"
+        write_csv([], path)
+        self.assertEqual(path.read_text(), "")
+
+    def test_only_error_trials_do_not_crash(self) -> None:
+        trials = self.make([TrialStatus.ERROR])
+        self.assertEqual(aggregate(trials, "auto"), [])
+        self.assertIn("## No scored trials", render_markdown([], trials, "auto", NOW))
 
 
 if __name__ == "__main__":

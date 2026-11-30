@@ -360,14 +360,13 @@ class GateTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("below the minimum 80%", result.message)
 
-    def test_error_and_timeout_trials_count_as_failed(self) -> None:
+    def test_timeout_trials_count_as_failed(self) -> None:
         trials = [
             make("claude", "m", "regression/a", True),
-            make("claude", "m", "regression/b", False, status=TrialStatus.ERROR),
             make("claude", "m", "regression/c", False, status=TrialStatus.TIMEOUT),
         ]
-        result = self.gate(self.info(), trials, 0.5)
-        self.assertEqual((result.ok, result.solved, result.runs), (False, 1, 3))
+        result = self.gate(self.info(), trials, 0.6)
+        self.assertEqual((result.ok, result.solved, result.runs), (False, 1, 2))
 
     def test_it_fails_closed_on_an_unfinished_run(self) -> None:
         result = self.gate(run_info(finished_at=None), self.trials(), 0.0)
@@ -437,10 +436,6 @@ class CompareTests(unittest.TestCase):
         self.assertFalse(better.has_regression)
         mixed = compare(sweep("x", [True] * 6 + [False] * 6), sweep("x", [False] * 6 + [True] * 6))
         self.assertEqual((mixed.has_regression, len(mixed.task_regressions)), (False, 6))
-
-    def test_an_error_trial_counts_as_failed(self) -> None:
-        errors = [make("x", "m", f"s/t{i}", False, status=TrialStatus.ERROR) for i in range(6)]
-        self.assertTrue(compare(sweep("x", [True] * 6), errors).has_regression)
 
     def test_only_pairs_present_in_both_runs_are_paired(self) -> None:
         cmp = compare(sweep("x", [True] * 6), sweep("x", [False] * 6, tasks=10))
@@ -586,3 +581,32 @@ class CompareTests(unittest.TestCase):
         for bad in (0.0, 1.0, -0.5, float("nan")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 compare(sweep("x", [True]), sweep("x", [True]), alpha=bad)
+
+
+class ErrorTrialTests(unittest.TestCase):
+    def test_gate_fails_closed_on_error_trial(self) -> None:
+        trials = [
+            make("claude", "m", "regression/a", True),
+            make("claude", "m", "regression/b", True, status=TrialStatus.ERROR),
+        ]
+        info = finished(targets=(target(harness="claude", model="m"),))
+        result = decide.gate(info, trials, "claude", "m", "regression", 0.0)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.message, "claude/m has 1 error trial(s) left after retries on suite 'regression'")
+
+    def test_compare_ignores_error_trials(self) -> None:
+        a = [make("x", "m", "s/a", False, status=TrialStatus.ERROR)] + sweep("x", [True] * 6, tasks=1)
+        b = [make("x", "m", "s/a", True)] + sweep("x", [True] * 6, tasks=1)
+        cmp = compare(a, b)
+        self.assertFalse(cmp.has_regression)
+        (row,) = cmp.targets
+        self.assertEqual((row["a"]["runs"], row["b"]["runs"]), (6, 7))
+
+    def test_compare_error_in_b_is_not_a_loss(self) -> None:
+        a = sweep("x", [True] * 6)
+        b = [make("x", "m", f"s/t{i}", False, status=TrialStatus.ERROR) for i in range(6)]
+        self.assertFalse(compare(a, b).has_regression)
+
+    def test_null_harness_detection_ignores_error_trials(self) -> None:
+        errored = make("real", "m", "s/a", False, status=TrialStatus.ERROR)
+        self.assertEqual(decide.null_harnesses([null_trial(), null_trial("suite/b"), errored]), frozenset({"null"}))
