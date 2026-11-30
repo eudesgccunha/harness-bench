@@ -20,6 +20,7 @@ from hbench.stats import (
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
+    rerun_disagreement,
     tie_leaders,
     wilson_interval,
 )
@@ -70,6 +71,16 @@ def _cost_interval(
     if len(known) != len(costs) or not any(t.passed for t in trials):
         return None
     return bootstrap_ratio_ci(known, [t.passed for t in trials], f"{harness}|{model}")
+
+
+def _rerun_disagreement(trials: Sequence[TrialResult]) -> float | None:
+    """The rerun noise of one pair: the disagreement between reps of the same task over its scored trials."""
+    by_task: dict[str, list[TrialResult]] = {}
+    for t in trials:
+        by_task.setdefault(t.task_id, []).append(t)
+    return rerun_disagreement(
+        {task: [t.passed for t in sorted(ts, key=lambda t: t.rep)] for task, ts in by_task.items()}
+    )
 
 
 def _pair_entry(
@@ -131,6 +142,7 @@ def _pair_entry(
         "tool_calls_per_solved": (tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
         "errors": len(errored),
         "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
+        "rerun_disagreement": _rerun_disagreement(trials),
     }
 
 
@@ -210,9 +222,9 @@ _HEAD = (
     "| # | Harness | Model | Solved | Pass rate | Cost/solved | Cost/run "
     "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) "
     "| Cost source | Pass 95% CI | pass@k | pass^k | Cost/solved 95% CI | Tie | Pareto "
-    "| Tool calls/run | Tool calls/solved | Errors | Wasted cost |"
+    "| Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |"
 )
-_COLUMNS = 24
+_COLUMNS = 25
 
 
 def _range(low: float | None, high: float | None, fmt: Callable[[float], str], unit: str = "") -> str:
@@ -231,7 +243,8 @@ def _table_line(i: int, t: Mapping[str, Any]) -> str:
         f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
         f"| {'' if t['tie_with'] is None else f'={t["tie_with"]}'} | {'yes' if t['pareto'] else ''} "
         f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} "
-        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} |"
+        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} "
+        f"| {'-' if t['rerun_disagreement'] is None else f'{t["rerun_disagreement"]:.0%}'} |"
     )
 
 

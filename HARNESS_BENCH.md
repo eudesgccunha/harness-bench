@@ -7422,6 +7422,9 @@ MAX_RUNS = 10_000
 # Fewest tasks a disagreement rate needs before it is reported (ADR 0015).
 MIN_NOISE_TASKS = 20
 
+# Default noise margin of `compare` and `recommend`, in percentage points (ADR 0015).
+DEFAULT_NOISE_MARGIN_PP = 3.0
+
 
 def _wilson(p: float, n: float, z: float) -> Interval:
     """Wilson score interval for the observed proportion `p` over `n` runs."""
@@ -7615,6 +7618,7 @@ from hbench.stats import (
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
+    rerun_disagreement,
     tie_leaders,
     wilson_interval,
 )
@@ -7665,6 +7669,16 @@ def _cost_interval(
     if len(known) != len(costs) or not any(t.passed for t in trials):
         return None
     return bootstrap_ratio_ci(known, [t.passed for t in trials], f"{harness}|{model}")
+
+
+def _rerun_disagreement(trials: Sequence[TrialResult]) -> float | None:
+    """The rerun noise of one pair: the disagreement between reps of the same task over its scored trials."""
+    by_task: dict[str, list[TrialResult]] = {}
+    for t in trials:
+        by_task.setdefault(t.task_id, []).append(t)
+    return rerun_disagreement(
+        {task: [t.passed for t in sorted(ts, key=lambda t: t.rep)] for task, ts in by_task.items()}
+    )
 
 
 def _pair_entry(
@@ -7726,6 +7740,7 @@ def _pair_entry(
         "tool_calls_per_solved": (tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
         "errors": len(errored),
         "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
+        "rerun_disagreement": _rerun_disagreement(trials),
     }
 
 
@@ -7805,9 +7820,9 @@ _HEAD = (
     "| # | Harness | Model | Solved | Pass rate | Cost/solved | Cost/run "
     "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) "
     "| Cost source | Pass 95% CI | pass@k | pass^k | Cost/solved 95% CI | Tie | Pareto "
-    "| Tool calls/run | Tool calls/solved | Errors | Wasted cost |"
+    "| Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |"
 )
-_COLUMNS = 24
+_COLUMNS = 25
 
 
 def _range(low: float | None, high: float | None, fmt: Callable[[float], str], unit: str = "") -> str:
@@ -7826,7 +7841,8 @@ def _table_line(i: int, t: Mapping[str, Any]) -> str:
         f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
         f"| {'' if t['tie_with'] is None else f'={t["tie_with"]}'} | {'yes' if t['pareto'] else ''} "
         f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} "
-        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} |"
+        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} "
+        f"| {'-' if t['rerun_disagreement'] is None else f'{t["rerun_disagreement"]:.0%}'} |"
     )
 
 
@@ -8778,6 +8794,7 @@ from hbench.profiles import apply_litellm_profile
 from hbench.report import COST_SOURCES
 from hbench.results import ResumeError, read_run
 from hbench.sinks.feed import SinkFeed
+from hbench.stats import DEFAULT_NOISE_MARGIN_PP
 from hbench.suites import Suite, SuiteError, load_suite, suite_label, suite_tasks
 
 MAX_SPEC_BYTES = 64 * 1024  # a spec is a few hundred bytes; a bigger input is not one
@@ -8799,8 +8816,9 @@ _DESCRIPTION = (
     "  python3 -m hbench plan      --config C [--only H...] [--reps N] [--run RUN_ID]   # a TrialSpec per line\n"
     "  python3 -m hbench run-trial --config C [--allow-unsandboxed] --spec FILE|-   # run one spec, print the result\n"
     "  python3 -m hbench finish    --config C --run RUN_ID [--no-report]   # close the run, write the report\n"
-    "  python3 -m hbench compare   RUN_A RUN_B [--alpha 0.05] [--json] [--fail-on-regression]   # run directories\n"
+    "  python3 -m hbench compare   RUN_A RUN_B [--alpha 0.05] [--noise-margin PP] [--json] [--fail-on-regression]\n"
     "  python3 -m hbench recommend RUN_DIR [--min-pass-rate P] [--max-cost-per-solved USD] [--write-target FILE]\n"
+    "                              [--noise-margin PP]\n"
     "  python3 -m hbench gate      RUN_DIR --min-pass-rate P (--target FILE | --harness H --model M)   # CI gate\n\n"
     "Add --litellm to run, report or reconcile for the LiteLLM-only benchmark."
 )
@@ -8848,6 +8866,16 @@ def _add_cost_source(p: argparse.ArgumentParser) -> None:
     p.add_argument("--litellm", action="store_true", help="use the LiteLLM (gateway) cost, as the LiteLLM report does")
 
 
+def _add_noise_margin(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--noise-margin",
+        type=float,
+        default=DEFAULT_NOISE_MARGIN_PP,
+        metavar="PP",
+        help="percentage points a difference may exceed the rerun noise and still count as within it (default 3)",
+    )
+
+
 def _add_decision_commands(sub: Any) -> None:
     """`compare`, `recommend` and `gate` (ADR 0013): they read run directories and need no config."""
     compare = sub.add_parser("compare", help="compare two runs: ranking diff and paired regressions")
@@ -8855,6 +8883,7 @@ def _add_decision_commands(sub: Any) -> None:
     compare.add_argument("run_b", metavar="RUN_B", help="the run directory to check against the baseline")
     _add_cost_source(compare)
     compare.add_argument("--alpha", type=float, default=0.05, help="significance of the McNemar test (default 0.05)")
+    _add_noise_margin(compare)
     compare.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     compare.add_argument(
         "--fail-on-regression", action="store_true", help="exit 1 when a target regressed (default: exit 0)"
@@ -8866,6 +8895,7 @@ def _add_decision_commands(sub: Any) -> None:
     recommend.add_argument("--max-cost-per-solved", type=float, metavar="USD")
     recommend.add_argument("--max-cost-per-run", type=float, metavar="USD")
     recommend.add_argument("--max-latency-s", type=float, metavar="S", help="average wall time per run")
+    _add_noise_margin(recommend)
     recommend.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     recommend.add_argument("--write-target", metavar="FILE", help="write the pick as a target file (JSON)")
     gate = sub.add_parser("gate", help="CI gate: exit 1 when the target's pass rate on a suite is too low")
@@ -9264,7 +9294,7 @@ def _compare(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     source = _cost_source(parser, args)
     runs = [_read_run_or_exit("compare", path) for path in (args.run_a, args.run_b)]
     try:
-        comparison = decide.compare(runs[0], runs[1], source, args.alpha)
+        comparison = decide.compare(runs[0], runs[1], source, args.alpha, args.noise_margin)
     except ValueError as e:
         sys.exit(f"compare: {e}")
     if args.json:
@@ -9286,7 +9316,7 @@ def _recommend(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
             max_cost_per_run=args.max_cost_per_run,
             max_latency_s=args.max_latency_s,
         )
-        recommendation = decide.recommend(info, trials, constraints, source)
+        recommendation = decide.recommend(info, trials, constraints, source, args.noise_margin)
         output = (
             json.dumps(decide.recommendation_json(recommendation), indent=2, sort_keys=True, allow_nan=False)
             if args.json
@@ -16090,18 +16120,21 @@ class ToolCallStatisticsTests(unittest.TestCase):
 
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
-        self.assertEqual(list(entry)[-4:], ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost"])
+        self.assertEqual(
+            list(entry)[-5:],
+            ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost", "rerun_disagreement"],
+        )
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
         known = render(self.trials(2, 4))
         unknown = render(self.trials(None))
-        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved | Errors | Wasted cost |", known)
-        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \| 0 \| \$0\.0000 \|\n")
-        self.assertRegex(unknown, r"\| n/a \| n/a \| 0 \| \$0\.0000 \|\n\n")
+        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |", known)
+        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \| 0 \| \$0\.0000 \| - \|\n")
+        self.assertRegex(unknown, r"\| n/a \| n/a \| 0 \| \$0\.0000 \| - \|\n\n")
 
     def test_nothing_solved_renders_inf_and_not_n_a_in_the_table(self) -> None:
         table = render(self.trials(3, passed=(False,)))
-        self.assertRegex(table, r"\| 3\.0 \| inf \| 0 \| \$0\.0000 \|\n")
+        self.assertRegex(table, r"\| 3\.0 \| inf \| 0 \| \$0\.0000 \| - \|\n")
 
     def test_formatting(self) -> None:
         self.assertEqual([fmt_tool_calls(v) for v in (None, math.inf, 0.0, 2.55)], ["n/a", "inf", "0.0", "2.5"])
@@ -16222,6 +16255,47 @@ class ErrorTrialTests(unittest.TestCase):
         self.assertIn("## No scored trials", render_markdown([], trials, "auto", NOW))
 
 
+class NoiseColumnTests(unittest.TestCase):
+    @staticmethod
+    def trials(reps: int, flips: int) -> list[Any]:
+        out = []
+        for i in range(20):
+            for rep in range(1, reps + 1):
+                passed = not (i < flips and rep == 2)
+                out.append(
+                    trial(
+                        target=target(harness="h", model="m"),
+                        task_id=f"t{i}",
+                        rep=rep,
+                        status=TrialStatus.PASSED if passed else TrialStatus.FAILED,
+                    )
+                )
+        return out
+
+    def test_report_has_noise_column(self) -> None:
+        trials = self.trials(2, 4)
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual(entry["rerun_disagreement"], 0.2)
+        md = render_markdown([entry], trials, "auto", NOW)
+        self.assertIn("| Errors | Wasted cost | Noise |", md)
+        row = next(line for line in md.splitlines() if line.startswith("| 1 |"))
+        self.assertTrue(row.endswith("| 20% |"), row)
+        one = self.trials(1, 0)
+        (entry,) = aggregate(one, "auto")
+        self.assertIsNone(entry["rerun_disagreement"])
+        row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
+        self.assertTrue(row.endswith("| - |"), row)
+
+    def test_noise_is_the_last_csv_column_and_unknown_is_empty(self) -> None:
+        path: Path = fixtures.tmpdir(self) / "s.csv"
+        write_csv(aggregate(self.trials(2, 4), "auto"), path)
+        header, row = path.read_text().splitlines()
+        self.assertEqual(header.split(",")[-3:], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-1], "0.2")
+        write_csv(aggregate(self.trials(1, 0), "auto"), path)
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-1], "")
+
+
 if __name__ == "__main__":
     unittest.main()
 ```
@@ -16256,7 +16330,7 @@ from hbench.core.schema import schema_document
 from hbench.profiles import apply_litellm_profile
 from test_api import ApiTestCase
 from test_core_models import T0, run_info
-from test_decide import make, null_trial
+from test_decide import make, noise_runs, null_trial
 from test_litellm import ScriptedServer, ok
 
 ROOT = fixtures.ROOT
@@ -16955,6 +17029,20 @@ class DecisionCommandTests(unittest.TestCase):
         if os.access(run_a + "/run.json", os.R_OK):  # running as root: permissions do not apply
             return
         self.assertIn("cannot be read", str(self.fails("recommend", run_a)))
+
+    def test_noise_margin_option(self) -> None:
+        run_a, run_b = (self.write_run(c * 32, t) for c, t in zip("ab", noise_runs(), strict=True))
+        out, _ = self.main("compare", run_a, run_b)
+        self.assertIn("difference within rerun noise (cross 24%, rerun 22%)", out)
+        out, _ = self.main("compare", run_a, run_b, "--noise-margin", "0")
+        self.assertNotIn("within rerun noise", out)
+        out, _ = self.main("recommend", run_a, "--noise-margin", "1.5", "--json")
+        self.assertEqual(json.loads(out)["noisy"], [])
+
+    def test_a_bad_noise_margin_is_rejected(self) -> None:
+        run_a, run_b = (self.write_run(c * 32, t) for c, t in zip("ab", noise_runs(), strict=True))
+        self.assertIn("noise_margin", str(self.fails("compare", run_a, run_b, "--noise-margin", "-1")))
+        self.assertIn("noise_margin", str(self.fails("recommend", run_a, "--noise-margin", "-1")))
 
     def test_compare_errors_exit_with_a_message(self) -> None:
         run_a, run_b = self.runs()

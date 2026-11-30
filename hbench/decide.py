@@ -15,7 +15,7 @@ from hbench.core.models import CONSTRAINT_KEYS, ContractError, Evidence, RunInfo
 from hbench.graders._files import read_artifact
 from hbench.report import aggregate, fmt_money, unscored_pairs
 from hbench.results import atomic_write
-from hbench.stats import mcnemar_exact, wilson_interval
+from hbench.stats import DEFAULT_NOISE_MARGIN_PP, cross_disagreement, mcnemar_exact, wilson_interval, within_noise
 
 MAX_TARGET_BYTES = 64 * 1024  # a decision is a few hundred bytes; a bigger file is not one
 
@@ -26,6 +26,11 @@ class TargetFileError(ValueError):
 
 def _name(harness: str, model: str) -> str:
     return f"{harness}/{model}"
+
+
+def _check_margin(noise_margin: float) -> None:
+    if not (math.isfinite(noise_margin) and noise_margin >= 0):
+        raise ValueError(f"noise_margin must be a finite number >= 0, got {noise_margin}")
 
 
 def _finite(value: float | None) -> float | None:
@@ -100,6 +105,7 @@ class Recommendation:
     candidates: tuple[Candidate, ...]
     pick: Candidate | None
     tied: tuple[str, ...]  # eligible targets whose cost-per-solved interval ties the pick's
+    noisy: tuple[str, ...]  # eligible targets whose difference from the pick is within rerun noise
     null_control: tuple[str, ...]
 
 
@@ -127,10 +133,16 @@ def _failures(entry: Mapping[str, Any], c: Constraints) -> tuple[str, ...]:
 
 
 def recommend(
-    info: RunInfo, trials: Sequence[TrialResult], constraints: Constraints, cost_source: str
+    info: RunInfo,
+    trials: Sequence[TrialResult],
+    constraints: Constraints,
+    cost_source: str,
+    noise_margin: float = DEFAULT_NOISE_MARGIN_PP,
 ) -> Recommendation:
     """Check every non-null target against `constraints`; the pick is the first eligible one in report order
-    (cheapest per solved task, unknown cost after known, higher pass rate first on equal cost)."""
+    (cheapest per solved task, unknown cost after known, higher pass rate first on equal cost). `noisy` lists the
+    other eligible targets whose disagreement with the pick is within `noise_margin` points of the rerun noise."""
+    _check_margin(noise_margin)
     nulls = null_harnesses(trials)
     table = aggregate(trials, cost_source, null_harnesses=nulls)
     candidates = tuple(
@@ -150,6 +162,16 @@ def recommend(
         tied = tuple(
             c.name for c in candidates if c is not pick and c.eligible and c.entry["tie_with"] == pick.entry["tie_with"]
         )
+    noisy: tuple[str, ...] = ()
+    if pick is not None:
+        pick_out = _outcomes(trials, (pick.harness, pick.model))
+        noisy = tuple(
+            c.name
+            for c in candidates
+            if c is not pick
+            and c.eligible
+            and _within_noise(pick_out, _outcomes(trials, (c.harness, c.model)), pick.entry, c.entry, noise_margin)
+        )
     return Recommendation(
         info=info,
         cost_source=cost_source,
@@ -157,8 +179,25 @@ def recommend(
         candidates=candidates,
         pick=pick,
         tied=tied,
+        noisy=noisy,
         null_control=tuple(_name(e["harness"], e["model"]) for e in table if e["null_control"]),
     )
+
+
+def _noise(entry_a: Mapping[str, Any], entry_b: Mapping[str, Any]) -> float | None:
+    """The larger rerun disagreement of two entries; unknown when either is unknown."""
+    a, b = entry_a["rerun_disagreement"], entry_b["rerun_disagreement"]
+    return None if a is None or b is None else max(a, b)
+
+
+def _within_noise(
+    out_a: Mapping[tuple[str, int], bool],
+    out_b: Mapping[tuple[str, int], bool],
+    entry_a: Mapping[str, Any],
+    entry_b: Mapping[str, Any],
+    margin_pp: float,
+) -> bool:
+    return within_noise(cross_disagreement(out_a, out_b), _noise(entry_a, entry_b), margin_pp)
 
 
 def decision_for(recommendation: Recommendation) -> TargetDecision:
@@ -238,6 +277,12 @@ def render_recommendation(rec: Recommendation) -> str:
                 f"**Warning:** statistically tied with {', '.join(rec.tied)} (cost-per-solved intervals overlap): "
                 "the pick is not clearly better. Run more repetitions before a switch.",
             ]
+        if rec.noisy:
+            lines += [
+                "",
+                f"**Warning:** within rerun noise of {', '.join(rec.noisy)}: the pick is not clearly better. "
+                "Run more repetitions before a switch.",
+            ]
     if rec.null_control:
         lines += ["", "## Negative control", "", f"Never recommended: {', '.join(rec.null_control)}."]
     return "\n".join(lines) + "\n"
@@ -268,6 +313,7 @@ def recommendation_json(rec: Recommendation) -> dict[str, Any]:
         "targets": targets,
         "pick": None if rec.pick is None else decision_for(rec).to_dict(),
         "tied_with": list(rec.tied),
+        "noisy": list(rec.noisy),
         "null_control": list(rec.null_control),
     }
 
@@ -458,13 +504,18 @@ def _null_in_both(trials_a: Sequence[TrialResult], trials_b: Sequence[TrialResul
     return frozenset(h for h in in_a | in_b if (h in null_a or h not in in_a) and (h in null_b or h not in in_b))
 
 
-def compare(a: Run, b: Run, cost_source: str, alpha: float = 0.05) -> Comparison:
+def compare(
+    a: Run, b: Run, cost_source: str, alpha: float = 0.05, noise_margin: float = DEFAULT_NOISE_MARGIN_PP
+) -> Comparison:
     """Compare run `a` (the baseline) with run `b`. A target in both runs regressed when, over the `(task, rep)` pairs
     present in both, it passed in A and failed in B more often than the reverse (`b > c`) and the exact McNemar test
     gives `p < alpha`. A `timeout` trial counts as failed; an `error` trial is not scored and leaves the pair.
-    Null-control pairs are listed apart from the ranking but still checked for regressions."""
+    Null-control pairs are listed apart from the ranking but still checked for regressions. Each target in both
+    runs also carries its cross disagreement, its rerun noise and whether the first is within `noise_margin`
+    points of the second (a note beside the regression test, which still decides)."""
     if not 0 < alpha < 1:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    _check_margin(noise_margin)
     (info_a, trials_a), (info_b, trials_b) = a, b
     nulls = _null_in_both(trials_a, trials_b)
     tables = [
@@ -480,6 +531,8 @@ def compare(a: Run, b: Run, cost_source: str, alpha: float = 0.05) -> Comparison
         if pair not in in_b:
             continue
         rank_b, entry_b = in_b[pair]
+        cross = cross_disagreement(_outcomes(trials_a, pair), _outcomes(trials_b, pair))
+        noise = _noise(entry_a, entry_b)
         rows.append(
             {
                 "harness": pair[0],
@@ -492,6 +545,9 @@ def compare(a: Run, b: Run, cost_source: str, alpha: float = 0.05) -> Comparison
                 "delta_cost_per_solved": _delta(
                     _finite(entry_a["cost_per_solved"]), _finite(entry_b["cost_per_solved"])
                 ),
+                "cross_disagreement": cross,
+                "rerun_disagreement": noise,
+                "within_noise": within_noise(cross, noise, noise_margin),
             }
         )
     # Regressions are checked for every target in both runs, whatever it looks like: a real target that fails
@@ -556,6 +612,12 @@ def render_comparison(cmp: Comparison) -> str:
             f"| {fmt_money(b['cost_per_solved'])} "
             f"| {'n/a' if delta_cost is None else f'{delta_cost:+.4f}'} |"
         )
+    lines += [
+        f"- {_name(row['harness'], row['model'])}: difference within rerun noise "
+        f"(cross {row['cross_disagreement']:.0%}, rerun {row['rerun_disagreement']:.0%})"
+        for row in cmp.targets
+        if row["within_noise"]
+    ]
     lines += ["", "## Regressions", ""]
     lines += [
         f"- {_name(r['harness'], r['model'])}: b={r['b']} passed in A and failed in B, c={r['c']} the reverse, "

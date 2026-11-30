@@ -398,18 +398,21 @@ class ToolCallStatisticsTests(unittest.TestCase):
 
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
-        self.assertEqual(list(entry)[-4:], ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost"])
+        self.assertEqual(
+            list(entry)[-5:],
+            ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost", "rerun_disagreement"],
+        )
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
         known = render(self.trials(2, 4))
         unknown = render(self.trials(None))
-        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved | Errors | Wasted cost |", known)
-        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \| 0 \| \$0\.0000 \|\n")
-        self.assertRegex(unknown, r"\| n/a \| n/a \| 0 \| \$0\.0000 \|\n\n")
+        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |", known)
+        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \| 0 \| \$0\.0000 \| - \|\n")
+        self.assertRegex(unknown, r"\| n/a \| n/a \| 0 \| \$0\.0000 \| - \|\n\n")
 
     def test_nothing_solved_renders_inf_and_not_n_a_in_the_table(self) -> None:
         table = render(self.trials(3, passed=(False,)))
-        self.assertRegex(table, r"\| 3\.0 \| inf \| 0 \| \$0\.0000 \|\n")
+        self.assertRegex(table, r"\| 3\.0 \| inf \| 0 \| \$0\.0000 \| - \|\n")
 
     def test_formatting(self) -> None:
         self.assertEqual([fmt_tool_calls(v) for v in (None, math.inf, 0.0, 2.55)], ["n/a", "inf", "0.0", "2.5"])
@@ -528,6 +531,47 @@ class ErrorTrialTests(unittest.TestCase):
         trials = self.make([TrialStatus.ERROR])
         self.assertEqual(aggregate(trials, "auto"), [])
         self.assertIn("## No scored trials", render_markdown([], trials, "auto", NOW))
+
+
+class NoiseColumnTests(unittest.TestCase):
+    @staticmethod
+    def trials(reps: int, flips: int) -> list[Any]:
+        out = []
+        for i in range(20):
+            for rep in range(1, reps + 1):
+                passed = not (i < flips and rep == 2)
+                out.append(
+                    trial(
+                        target=target(harness="h", model="m"),
+                        task_id=f"t{i}",
+                        rep=rep,
+                        status=TrialStatus.PASSED if passed else TrialStatus.FAILED,
+                    )
+                )
+        return out
+
+    def test_report_has_noise_column(self) -> None:
+        trials = self.trials(2, 4)
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual(entry["rerun_disagreement"], 0.2)
+        md = render_markdown([entry], trials, "auto", NOW)
+        self.assertIn("| Errors | Wasted cost | Noise |", md)
+        row = next(line for line in md.splitlines() if line.startswith("| 1 |"))
+        self.assertTrue(row.endswith("| 20% |"), row)
+        one = self.trials(1, 0)
+        (entry,) = aggregate(one, "auto")
+        self.assertIsNone(entry["rerun_disagreement"])
+        row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
+        self.assertTrue(row.endswith("| - |"), row)
+
+    def test_noise_is_the_last_csv_column_and_unknown_is_empty(self) -> None:
+        path: Path = fixtures.tmpdir(self) / "s.csv"
+        write_csv(aggregate(self.trials(2, 4), "auto"), path)
+        header, row = path.read_text().splitlines()
+        self.assertEqual(header.split(",")[-3:], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-1], "0.2")
+        write_csv(aggregate(self.trials(1, 0), "auto"), path)
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-1], "")
 
 
 if __name__ == "__main__":

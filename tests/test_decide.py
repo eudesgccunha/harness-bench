@@ -1,5 +1,6 @@
 """Tests for `hbench.decide`: recommend, the target file and the CI gate (trials are built in memory)."""
 
+import dataclasses
 import hashlib
 import json
 import unittest
@@ -655,3 +656,92 @@ class CompareUnscoredWarningTests(unittest.TestCase):
         a = sweep("x", [True] * 2)
         self.assertEqual(compare(a, a).warnings, ())
         self.assertEqual(compare(a[1:] + err, a).warnings, ())
+
+
+def reps_of(harness: str, pattern: dict[int, tuple[bool, bool]], tasks: int, default: tuple[bool, bool]) -> list[Any]:
+    """`tasks` tasks x 2 reps of `harness/m`; `pattern` overrides the (rep 1, rep 2) outcomes of some tasks."""
+    out = []
+    for i in range(tasks):
+        first, second = pattern.get(i, default)
+        out += [make(harness, "m", f"s/t{i}", first, rep=1), make(harness, "m", f"s/t{i}", second, rep=2)]
+    return out
+
+
+def noise_runs() -> tuple[list[Any], list[Any]]:
+    """100 tasks x 2 reps of one target. Run A: 22 tasks flip between reps (rerun 22%), the rest pass.
+    Run B: the same 22 flip, and 24 other tasks fail twice. Cross disagreement: 48 of 200 runs = 24%."""
+    flips = {i: (True, False) for i in range(22)}
+    a = reps_of("x", flips, 100, (True, True))
+    b = reps_of("x", {**flips, **{i: (False, False) for i in range(22, 46)}}, 100, (True, True))
+    return a, b
+
+
+class NoiseTests(unittest.TestCase):
+    def test_compare_flags_difference_within_noise(self) -> None:
+        a, b = noise_runs()
+        cmp = compare(a, b, noise_margin=3.0)
+        (row,) = cmp.targets
+        self.assertAlmostEqual(row["cross_disagreement"], 0.24)
+        self.assertAlmostEqual(row["rerun_disagreement"], 0.22)
+        self.assertIs(row["within_noise"], True)
+        self.assertIn("- x/m: difference within rerun noise (cross 24%, rerun 22%)", decide.render_comparison(cmp))
+        self.assertTrue(cmp.has_regression)  # McNemar still decides; the note sits beside it
+        self.assertEqual(cmp.to_dict()["targets"][0]["within_noise"], True)
+
+    def test_compare_margin_decides_the_note(self) -> None:
+        a, b = noise_runs()
+        cmp = compare(a, b, noise_margin=0)
+        self.assertIs(cmp.targets[0]["within_noise"], False)
+        self.assertNotIn("within rerun noise", decide.render_comparison(cmp))
+
+    def test_compare_rejects_a_bad_margin(self) -> None:
+        a, b = noise_runs()
+        for bad in (-1.0, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "noise_margin"):
+                compare(a, b, noise_margin=bad)
+        with self.assertRaisesRegex(ValueError, "noise_margin"):
+            decide.recommend(finished(), a, decide.Constraints(), "auto", noise_margin=-1.0)
+
+    def test_compare_no_note_below_minimum_data(self) -> None:
+        a = reps_of("x", {i: (True, False) for i in range(5)}, 10, (True, True))
+        b = reps_of("x", {i: (False, False) for i in range(5, 9)}, 10, (True, True))
+        cmp = compare(a, b)
+        (row,) = cmp.targets
+        self.assertIsNone(row["cross_disagreement"])
+        self.assertIsNone(row["rerun_disagreement"])
+        self.assertIs(row["within_noise"], False)
+        self.assertNotIn("within rerun noise", decide.render_comparison(cmp))
+
+    def test_recommend_lists_noisy_targets(self) -> None:
+        trials = [
+            *[
+                dataclasses.replace(t, usage=usage(costs=Costs(price_table=c)))
+                for c, ts in (
+                    (0.1, reps_of("h1", {i: (True, False) for i in range(4)}, 20, (True, True))),
+                    (0.5, reps_of("h2", {i: (True, False) for i in range(4, 8)}, 20, (True, True))),
+                )
+                for t in ts
+            ],
+        ]
+        rec = decide.recommend(finished(), trials, decide.Constraints(), "auto", noise_margin=3.0)
+        assert rec.pick is not None
+        self.assertEqual(rec.pick.name, "h1/m")
+        self.assertEqual(rec.noisy, ("h2/m",))
+        self.assertIn(
+            "**Warning:** within rerun noise of h2/m: the pick is not clearly better. "
+            "Run more repetitions before a switch.",
+            decide.render_recommendation(rec),
+        )
+        self.assertEqual(decide.recommendation_json(rec)["noisy"], ["h2/m"])
+        quiet = decide.recommend(finished(), trials, decide.Constraints(), "auto", noise_margin=0)
+        self.assertEqual(quiet.noisy, ())
+        self.assertNotIn("within rerun noise", decide.render_recommendation(quiet))
+
+    def test_recommend_skips_ineligible_and_clear_differences(self) -> None:
+        a = reps_of("h1", {i: (True, False) for i in range(4)}, 20, (True, True))
+        far = reps_of("h2", {i: (False, False) for i in range(10)}, 20, (True, True))
+        rec = decide.recommend(finished(), a + far, decide.Constraints(), "auto")
+        self.assertEqual(rec.noisy, ())
+        rec = decide.recommend(finished(), a + far, decide.Constraints(min_pass_rate=0.99), "auto")
+        self.assertIsNone(rec.pick)
+        self.assertEqual(rec.noisy, ())

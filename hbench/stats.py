@@ -12,6 +12,9 @@ MAX_RUNS = 10_000
 # Fewest tasks a disagreement rate needs before it is reported (ADR 0015).
 MIN_NOISE_TASKS = 20
 
+# Default noise margin of `compare` and `recommend`, in percentage points (ADR 0015).
+DEFAULT_NOISE_MARGIN_PP = 3.0
+
 
 def _wilson(p: float, n: float, z: float) -> Interval:
     """Wilson score interval for the observed proportion `p` over `n` runs."""

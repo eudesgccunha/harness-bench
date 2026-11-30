@@ -25,7 +25,7 @@ from hbench.core.schema import schema_document
 from hbench.profiles import apply_litellm_profile
 from test_api import ApiTestCase
 from test_core_models import T0, run_info
-from test_decide import make, null_trial
+from test_decide import make, noise_runs, null_trial
 from test_litellm import ScriptedServer, ok
 
 ROOT = fixtures.ROOT
@@ -724,6 +724,20 @@ class DecisionCommandTests(unittest.TestCase):
         if os.access(run_a + "/run.json", os.R_OK):  # running as root: permissions do not apply
             return
         self.assertIn("cannot be read", str(self.fails("recommend", run_a)))
+
+    def test_noise_margin_option(self) -> None:
+        run_a, run_b = (self.write_run(c * 32, t) for c, t in zip("ab", noise_runs(), strict=True))
+        out, _ = self.main("compare", run_a, run_b)
+        self.assertIn("difference within rerun noise (cross 24%, rerun 22%)", out)
+        out, _ = self.main("compare", run_a, run_b, "--noise-margin", "0")
+        self.assertNotIn("within rerun noise", out)
+        out, _ = self.main("recommend", run_a, "--noise-margin", "1.5", "--json")
+        self.assertEqual(json.loads(out)["noisy"], [])
+
+    def test_a_bad_noise_margin_is_rejected(self) -> None:
+        run_a, run_b = (self.write_run(c * 32, t) for c, t in zip("ab", noise_runs(), strict=True))
+        self.assertIn("noise_margin", str(self.fails("compare", run_a, run_b, "--noise-margin", "-1")))
+        self.assertIn("noise_margin", str(self.fails("recommend", run_a, "--noise-margin", "-1")))
 
     def test_compare_errors_exit_with_a_message(self) -> None:
         run_a, run_b = self.runs()
