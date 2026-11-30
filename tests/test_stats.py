@@ -5,15 +5,19 @@ import unittest
 
 from hbench.stats import (
     _splitmix64,
+    MIN_NOISE_TASKS,
     bootstrap_ratio_ci,
+    cross_disagreement,
     mcnemar_exact,
     mean_over_tasks,
     pareto_front,
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
+    rerun_disagreement,
     tie_leaders,
     wilson_interval,
+    within_noise,
 )
 
 
@@ -142,6 +146,47 @@ class RepsTests(unittest.TestCase):
 
     def test_unreachable_width_gives_none(self) -> None:
         self.assertIsNone(reps_for_ci_width(0.5, 1e-9, 1, max_runs=50))
+
+
+class NoiseTests(unittest.TestCase):
+    def test_rerun_disagreement_counts_pairs(self) -> None:
+        self.assertEqual(rerun_disagreement({f"t{i}": [True, False] for i in range(20)}), 1.0)
+        self.assertEqual(rerun_disagreement({f"t{i}": [True, True] for i in range(20)}), 0.0)
+        mixed = {f"t{i}": [True, False] for i in range(10)} | {f"u{i}": [True, True] for i in range(10)}
+        self.assertEqual(rerun_disagreement(mixed), 0.5)
+
+    def test_rerun_disagreement_three_reps(self) -> None:
+        outcomes = {f"t{i}": [True, True, True] for i in range(19)} | {"odd": [True, True, False]}
+        self.assertAlmostEqual(rerun_disagreement(outcomes) or 0.0, 2 / 60)
+
+    def test_rerun_disagreement_unknown_below_minimum(self) -> None:
+        self.assertIsNone(rerun_disagreement({f"t{i}": [True, False] for i in range(19)}))
+        self.assertIsNone(rerun_disagreement({f"t{i}": [True] for i in range(20)}))
+
+    def test_single_rep_tasks_do_not_count_toward_minimum(self) -> None:
+        outcomes = {f"t{i}": [True, False] for i in range(19)} | {f"s{i}": [True] for i in range(5)}
+        self.assertIsNone(rerun_disagreement(outcomes))
+
+    def test_cross_disagreement(self) -> None:
+        a = {(f"t{i}", 0): True for i in range(20)}
+        b = {(f"t{i}", 0): i >= 4 for i in range(20)}
+        self.assertEqual(cross_disagreement(a, b), 0.2)
+        self.assertIsNone(cross_disagreement(a, {(f"x{i}", 0): True for i in range(20)}))
+
+    def test_cross_disagreement_needs_distinct_tasks(self) -> None:
+        a = {("t", rep): True for rep in range(30)}
+        self.assertIsNone(cross_disagreement(a, dict(a)))
+
+    def test_within_noise(self) -> None:
+        self.assertTrue(within_noise(0.24, 0.22, 3.0))
+        self.assertFalse(within_noise(0.26, 0.22, 3.0))
+        self.assertFalse(within_noise(None, 0.22, 3.0))
+        self.assertFalse(within_noise(0.24, None, 3.0))
+
+    def test_within_noise_zero_margin(self) -> None:
+        self.assertFalse(within_noise(0.22, 0.22, 0.0))
+        self.assertTrue(within_noise(0.2, 0.22, 0.0))
+        self.assertEqual(MIN_NOISE_TASKS, 20)
 
 
 if __name__ == "__main__":

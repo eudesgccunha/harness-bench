@@ -2,12 +2,15 @@
 
 import hashlib
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 Interval = tuple[float, float]
 
 # Upper limit of total runs the repetitions recommendation searches.
 MAX_RUNS = 10_000
+
+# Fewest tasks a disagreement rate needs before it is reported (ADR 0015).
+MIN_NOISE_TASKS = 20
 
 
 def _wilson(p: float, n: float, z: float) -> Interval:
@@ -133,3 +136,45 @@ def reps_for_ci_width(
         if high - low <= width:
             return math.ceil(n / tasks)
     return None
+
+
+def rerun_disagreement(outcomes: Mapping[str, Sequence[bool]]) -> float | None:
+    """Share of rep pairs of the same task whose outcomes differ (the rerun noise).
+
+    Only tasks with 2 or more reps count; `None` when fewer than `MIN_NOISE_TASKS` such tasks exist.
+    """
+    differing = 0
+    total = 0
+    tasks = 0
+    for reps in outcomes.values():
+        k = len(reps)
+        if k < 2:
+            continue
+        tasks += 1
+        passed = sum(reps)
+        differing += passed * (k - passed)
+        total += k * (k - 1) // 2
+    if tasks < MIN_NOISE_TASKS:
+        return None
+    return differing / total
+
+
+def cross_disagreement(a: Mapping[tuple[str, int], bool], b: Mapping[tuple[str, int], bool]) -> float | None:
+    """Share of `(task, rep)` keys present in both runs whose outcomes differ.
+
+    `None` when fewer than `MIN_NOISE_TASKS` distinct tasks are among the shared keys.
+    """
+    shared = a.keys() & b.keys()
+    if len({task for task, _ in shared}) < MIN_NOISE_TASKS:
+        return None
+    return sum(a[key] != b[key] for key in shared) / len(shared)
+
+
+def within_noise(cross: float | None, noise: float | None, margin_pp: float) -> bool:
+    """Whether the cross disagreement exceeds the rerun noise by less than `margin_pp` percentage points.
+
+    Unknown (`None`) on either side is never within noise. Rounded to absorb float error at the boundary.
+    """
+    if cross is None or noise is None:
+        return False
+    return round(cross - noise - margin_pp / 100, 12) < 0

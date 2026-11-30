@@ -7412,12 +7412,15 @@ def heartbeat_is_live(path: Path, now: datetime | None = None, max_age_s: float 
 
 import hashlib
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 Interval = tuple[float, float]
 
 # Upper limit of total runs the repetitions recommendation searches.
 MAX_RUNS = 10_000
+
+# Fewest tasks a disagreement rate needs before it is reported (ADR 0015).
+MIN_NOISE_TASKS = 20
 
 
 def _wilson(p: float, n: float, z: float) -> Interval:
@@ -7543,6 +7546,48 @@ def reps_for_ci_width(
         if high - low <= width:
             return math.ceil(n / tasks)
     return None
+
+
+def rerun_disagreement(outcomes: Mapping[str, Sequence[bool]]) -> float | None:
+    """Share of rep pairs of the same task whose outcomes differ (the rerun noise).
+
+    Only tasks with 2 or more reps count; `None` when fewer than `MIN_NOISE_TASKS` such tasks exist.
+    """
+    differing = 0
+    total = 0
+    tasks = 0
+    for reps in outcomes.values():
+        k = len(reps)
+        if k < 2:
+            continue
+        tasks += 1
+        passed = sum(reps)
+        differing += passed * (k - passed)
+        total += k * (k - 1) // 2
+    if tasks < MIN_NOISE_TASKS:
+        return None
+    return differing / total
+
+
+def cross_disagreement(a: Mapping[tuple[str, int], bool], b: Mapping[tuple[str, int], bool]) -> float | None:
+    """Share of `(task, rep)` keys present in both runs whose outcomes differ.
+
+    `None` when fewer than `MIN_NOISE_TASKS` distinct tasks are among the shared keys.
+    """
+    shared = a.keys() & b.keys()
+    if len({task for task, _ in shared}) < MIN_NOISE_TASKS:
+        return None
+    return sum(a[key] != b[key] for key in shared) / len(shared)
+
+
+def within_noise(cross: float | None, noise: float | None, margin_pp: float) -> bool:
+    """Whether the cross disagreement exceeds the rerun noise by less than `margin_pp` percentage points.
+
+    Unknown (`None`) on either side is never within noise. Rounded to absorb float error at the boundary.
+    """
+    if cross is None or noise is None:
+        return False
+    return round(cross - noise - margin_pp / 100, 12) < 0
 ```
 
 `hbench/report.py`:
@@ -15454,15 +15499,19 @@ import unittest
 
 from hbench.stats import (
     _splitmix64,
+    MIN_NOISE_TASKS,
     bootstrap_ratio_ci,
+    cross_disagreement,
     mcnemar_exact,
     mean_over_tasks,
     pareto_front,
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
+    rerun_disagreement,
     tie_leaders,
     wilson_interval,
+    within_noise,
 )
 
 
@@ -15591,6 +15640,47 @@ class RepsTests(unittest.TestCase):
 
     def test_unreachable_width_gives_none(self) -> None:
         self.assertIsNone(reps_for_ci_width(0.5, 1e-9, 1, max_runs=50))
+
+
+class NoiseTests(unittest.TestCase):
+    def test_rerun_disagreement_counts_pairs(self) -> None:
+        self.assertEqual(rerun_disagreement({f"t{i}": [True, False] for i in range(20)}), 1.0)
+        self.assertEqual(rerun_disagreement({f"t{i}": [True, True] for i in range(20)}), 0.0)
+        mixed = {f"t{i}": [True, False] for i in range(10)} | {f"u{i}": [True, True] for i in range(10)}
+        self.assertEqual(rerun_disagreement(mixed), 0.5)
+
+    def test_rerun_disagreement_three_reps(self) -> None:
+        outcomes = {f"t{i}": [True, True, True] for i in range(19)} | {"odd": [True, True, False]}
+        self.assertAlmostEqual(rerun_disagreement(outcomes) or 0.0, 2 / 60)
+
+    def test_rerun_disagreement_unknown_below_minimum(self) -> None:
+        self.assertIsNone(rerun_disagreement({f"t{i}": [True, False] for i in range(19)}))
+        self.assertIsNone(rerun_disagreement({f"t{i}": [True] for i in range(20)}))
+
+    def test_single_rep_tasks_do_not_count_toward_minimum(self) -> None:
+        outcomes = {f"t{i}": [True, False] for i in range(19)} | {f"s{i}": [True] for i in range(5)}
+        self.assertIsNone(rerun_disagreement(outcomes))
+
+    def test_cross_disagreement(self) -> None:
+        a = {(f"t{i}", 0): True for i in range(20)}
+        b = {(f"t{i}", 0): i >= 4 for i in range(20)}
+        self.assertEqual(cross_disagreement(a, b), 0.2)
+        self.assertIsNone(cross_disagreement(a, {(f"x{i}", 0): True for i in range(20)}))
+
+    def test_cross_disagreement_needs_distinct_tasks(self) -> None:
+        a = {("t", rep): True for rep in range(30)}
+        self.assertIsNone(cross_disagreement(a, dict(a)))
+
+    def test_within_noise(self) -> None:
+        self.assertTrue(within_noise(0.24, 0.22, 3.0))
+        self.assertFalse(within_noise(0.26, 0.22, 3.0))
+        self.assertFalse(within_noise(None, 0.22, 3.0))
+        self.assertFalse(within_noise(0.24, None, 3.0))
+
+    def test_within_noise_zero_margin(self) -> None:
+        self.assertFalse(within_noise(0.22, 0.22, 0.0))
+        self.assertTrue(within_noise(0.2, 0.22, 0.0))
+        self.assertEqual(MIN_NOISE_TASKS, 20)
 
 
 if __name__ == "__main__":
