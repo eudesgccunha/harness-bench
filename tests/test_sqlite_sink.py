@@ -206,6 +206,15 @@ class ScorecardTests(SqliteTestCase):
     def test_every_query_of_the_file_is_found_and_runs(self) -> None:
         self.assertEqual(set(queries()), {"pass_rate", "pass_hat_k", "cost_per_success"})
 
+    def test_an_error_trial_is_left_out_of_every_query(self) -> None:
+        before = {name: self.run_query(name) for name in queries()}
+        sink = SqliteSink(self.path)
+        sink.open(make_info())
+        sink.write(make_trial(task_id="c", harness="good", rep=1, status=TrialStatus.ERROR, cost=9.0))
+        sink.write(make_trial(task_id="c", harness="flaky", rep=1, status=TrialStatus.ERROR, cost=9.0))
+        sink.close(make_info())
+        self.assertEqual({name: self.run_query(name) for name in queries()}, before)
+
     def test_pass_rate(self) -> None:
         self.assertEqual(self.run_query("pass_rate"), {"good/fix": (4, 4, 1.0), "flaky/fix": (4, 1, 0.25)})
 
