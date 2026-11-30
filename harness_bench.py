@@ -44,7 +44,7 @@ from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
 from hbench.core.ids import new_run_id, sha256_json, trial_id  # noqa: E402
-from hbench.core.models import GraderResult, RunInfo, Target, TrialResult  # noqa: E402
+from hbench.core.models import GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, Change, GradeContext, GradePlan, compose, grade_plan  # noqa: E402
 from hbench.results import HEARTBEAT_FILE, Heartbeat, ResumeError, RunWriter, apply_gateway_costs  # noqa: E402
 from hbench.results import locked_append  # noqa: E402
@@ -1288,17 +1288,28 @@ def run_trial_isolated(
                 shutil.rmtree(work_root, ignore_errors=True)
 
 
-def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
-    """One trial: workdir, setup, baseline, agent, audit diff, protected paths, graders; then its two result rows
-    (`trials.jsonl` first, flushed to disk, so a crash between the two can only lose the legacy row). The trial's
+@dataclass(frozen=True)
+class _Attempt:
+    """What one attempt at a trial left behind: its legacy row and graders."""
+
+    row: dict[str, Any]
+    grader_results: list[GraderResult]
+    test_timed_out: bool
+    reason: TerminationReason
+
+
+def _trial_tag(planned: _Planned) -> str:
+    return f"{safe(planned.task['id'])}__{safe(planned.hname)}__{safe(planned.model)}__r{planned.rep}"
+
+
+def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
+    """One attempt at a trial: workdir, setup, baseline, agent, audit diff, protected paths, graders. The attempt's
     sandbox session is always destroyed."""
     task, h, hname, model, rep = planned.task, planned.harness, planned.hname, planned.model, planned.rep
     runner, price = planned.runner, planned.price
     cmd = runner.command(model, task["prompt"])
     m.heartbeat.beat(tid, "setup")
-    if m.resuming:
-        m.sandbox.reclaim(tid)  # a container the killed run left running for this very trial
-    tag = f"{safe(task['id'])}__{safe(hname)}__{safe(model)}__r{rep}"
+    tag = _trial_tag(planned)
     workdir = m.work_root / tag
     run_tag = f"bench-{datetime.now().strftime('%Y%m%d%H%M%S')}-{tag}"
     cmd_env = base_env(m.cfg)
@@ -1385,7 +1396,6 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
         passed = passed and not lost  # also when it was a grader's own container
     finally:
         destroy_or_warn(session, tag)
-    m.heartbeat.beat(tid, "record")
     test_to = any(r.timed_out for r in grader_results)
 
     row = {
@@ -1406,6 +1416,20 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
         **usage,
         "cost_computed": computed_cost(usage, price) if parse_ok else None,
     }
+    return _Attempt(row=row, grader_results=grader_results, test_timed_out=test_to, reason=TerminationReason.NONE)
+
+
+def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
+    """One trial: an attempt, then its two result rows (`trials.jsonl` first, flushed to disk, so a crash between the
+    two can only lose the legacy row)."""
+    task, runner = planned.task, planned.runner
+    tag = _trial_tag(planned)
+    workdir = m.work_root / tag
+    if m.resuming:
+        m.sandbox.reclaim(tid)  # a container the killed run left running for this very trial
+    attempt = _attempt_trial(m, planned, tid)
+    row, grader_results = attempt.row, attempt.grader_results
+    m.heartbeat.beat(tid, "record")
     # Built before the legacy row is written, so a bad row cannot leave the two files out of step.
     trial = replace(
         trial_from_row_lenient(
@@ -1413,7 +1437,7 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
             run_id=m.writer.info.run_id,
             suite_version=m.writer.info.suite_version,
             harness_version=runner.version(),
-            test_timed_out=test_to,
+            test_timed_out=attempt.test_timed_out,
             graders=grader_results if task.get("graders") else None,
             warn=print,
         ),
@@ -1423,10 +1447,10 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
     if stored is trial:
         m.sinks.write(trial)  # after `trials.jsonl`, which is the source of truth; a failing sink never stops the run
         locked_append(m.results_path, json.dumps(row) + "\n")
-        tokens = sum(usage[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write"))
+        tokens = sum(row[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write"))
         print(
             f"done  {tag} passed={row['passed']} tokens={tokens}"
-            f" cost={row['cost_computed'] if row['cost_computed'] is not None else usage['cost_reported']}",
+            f" cost={row['cost_computed'] if row['cost_computed'] is not None else row['cost_reported']}",
             flush=True,
         )
     else:  # another worker recorded this very trial first (an orchestrator retry): its record counts
