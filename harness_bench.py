@@ -1467,7 +1467,7 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
         reason = TerminationReason.CONTAINER_START
     elif rc is not None and (rc != 0 or timed_out):
         reason = classify_agent_end(runner, rc, timed_out, stdout, stderr)
-    elif infra:
+    elif infra and not test_to:  # a hidden test that timed out stays a timeout
         reason = infra[0]
     else:
         reason = TerminationReason.NONE

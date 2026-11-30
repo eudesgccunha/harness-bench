@@ -23,7 +23,9 @@ Two parallel vocabularies would drift, so this ADR replaces it.
    a grader or judge (provider or authentication error). It stays `failed` when the agent
    caused it: malformed output, refusal, context overflow, exhausted budget, a harness CLI
    crash with a healthy gateway. When the cause is unknown the trial is `failed`, never
-   `error`, because `error` hides a trial from the ranking.
+   `error`, because `error` hides a trial from the ranking. Today `container_start` comes only
+   from a `SandboxError` raised inside a trial (the Docker sandbox's trial-id check); a
+   `docker run` failure with exit 125 is classified `harness_crash` (`failed`).
 2. **`termination_reason`.** `TrialResult` gains an optional field with a closed enum:
    `none`, `rate_limit`, `provider_error`, `container_start`, `grader_error`, `agent_timeout`,
    `malformed_output`, `context_overflow`, `budget_exhausted`, `harness_crash`. The first four
@@ -32,8 +34,8 @@ Two parallel vocabularies would drift, so this ADR replaces it.
    groups failures by this field and replaces the M6 breakdown.
 3. **Detection.** A `HarnessRunner` may return a termination hint while it parses output
    (for example `context_overflow`); it still never starts a process ([ADR 0007](0007-runner-and-grader-protocols.md)).
-   The engine classifies the rest by rule: exit code, timeout, and the HTTP status the
-   gateway logged. An unknown reason becomes `harness_crash` with status `failed`.
+   The engine classifies the rest by rule: exit code, timeout, and the output text of the agent
+   step (stderr and the end of stdout), not the HTTP status the gateway logged. An unknown reason becomes `harness_crash` with status `failed`.
 4. **Retry.** The engine reruns an `error` trial up to 2 times in the same run, with the same
    `trial_id`, and keeps only the last attempt. If it is still `error`, it is recorded as
    `error`. `run --resume` reruns `error` trials as well as missing ones.
@@ -55,3 +57,7 @@ Two parallel vocabularies would drift, so this ADR replaces it.
   penalizing the target, which is the safe side for a benchmark that recommends a choice.
 - Adapters gain one optional hint. Existing adapters keep working without it.
 - Report goldens and the SQL schema change once.
+- Known bias: with a persistently down judge in `any` or `weighted` grading, passing trials are
+  kept and failing ones become `error` and leave the ranking, which can inflate the pass rate.
+  `gate` fails closed on remaining `error` trials, and `Errors` and `wasted_cost` show them in
+  the report.

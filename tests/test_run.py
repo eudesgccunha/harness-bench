@@ -10,7 +10,7 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
-from hbench.core.models import TerminationReason
+from hbench.core.models import INFRA_REASONS, TerminationReason
 from hbench.judge import JudgeError
 from hbench.sandboxes import SandboxError
 from hbench.core.ids import sha256_json
@@ -648,7 +648,28 @@ class InfraRetryTests(RunTestCase):
         self.task["test_timeout"] = 1
         (trial,) = self.run_with("fix")
         self.assertEqual((trial["status"], self.agent_runs()), ("timeout", 1))
-        self.assertNotEqual(trial.get("termination_reason"), "grader_error")
+        self.assertNotIn(trial.get("termination_reason"), {r.value for r in INFRA_REASONS})
+
+    def test_grader_timeout_with_a_judge_error_stays_timeout(self) -> None:
+        (self.base / "rubrics").mkdir()
+        (self.base / "rubrics" / "q.json").write_text('{"id": "q", "version": "1", "criteria": "fine"}')
+        self.task["test"] = f"{fixtures.PY} -c 'import time; time.sleep(60)'"
+        self.task["test_timeout"] = 1
+        self.task["graders"] = [
+            {"type": "hidden_tests"},
+            {"type": "llm_rubric", "file": "fizzbuzz.py", "rubric": "rubrics/q.json"},
+        ]
+        self.cfg["judge"] = {"base_url": "https://gw.example.com", "api_key": "${JUDGE_KEY}", "model": "m"}
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("the judge request failed")
+        with (
+            mock.patch.dict("os.environ", {"JUDGE_KEY": fixtures.fake_secret("judge")}),
+            mock.patch.object(hb, "make_judge", return_value=judge),
+        ):
+            (trial,) = self.run_with("fix")
+        judge.score.assert_called()
+        self.assertEqual((trial["status"], self.agent_runs()), ("timeout", 1))
+        self.assertNotIn(trial.get("termination_reason"), {r.value for r in INFRA_REASONS})
 
     def test_sandbox_error_becomes_container_start_error(self) -> None:
         failing = mock.Mock(isolated=True)
