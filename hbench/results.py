@@ -22,7 +22,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Self, TextIO
 
-from hbench.core.models import ContractError, Costs, RunInfo, TrialResult
+from hbench.core.models import ContractError, Costs, RunInfo, TrialResult, TrialStatus
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -74,12 +74,14 @@ def locked_append(path: Path, text: str) -> None:
 @dataclass
 class LogCursor:
     """What a reader of a line file keeps between calls of `locked_log`: where it stopped, which file that was, and
-    what the caller learned from the lines (`ids`). `fresh` says the last read began at the start of the file."""
+    what the caller learned from the lines (`ids`, and `errors`: the ids whose last line is an `error` trial, which a
+    newer line may still replace). `fresh` says the last read began at the start of the file."""
 
     inode: int | None = None
     offset: int = 0
     fresh: bool = True
     ids: set[str] = field(default_factory=set)
+    errors: set[str] = field(default_factory=set)
 
 
 @contextlib.contextmanager
@@ -90,7 +92,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
 
     Only the lines added since the `cursor`'s last read come back, so a long file is not read again for every line.
     A file that shrank or was replaced (another inode) is read from the start: `cursor.fresh` is True and
-    `cursor.ids` is emptied; the caller refills it from the lines it gets."""
+    `cursor.ids` and `cursor.errors` are emptied; the caller refills it from the lines it gets."""
     with path.open("a+") as f, _exclusive(f):
         stat = os.fstat(f.fileno())
         start = cursor.offset if cursor.inode == stat.st_ino and cursor.offset <= stat.st_size else 0
@@ -102,6 +104,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
             f.truncate(end)
         if start == 0:
             cursor.ids.clear()
+            cursor.errors.clear()
         cursor.fresh, cursor.inode, cursor.offset = start == 0, stat.st_ino, end
         yield f, complete
 
@@ -169,35 +172,47 @@ class RunWriter:
             atomic_write(self.trials_path, text[: text.rfind("\n") + 1])
 
     def trials(self) -> list[TrialResult]:
-        """The trials written so far. Raises `ResumeError` when `trials.jsonl` holds anything else."""
+        """The trials written so far, one per `trial_id`: its last line (a rerun replaces an `error`), in the order
+        of the id's first line. Raises `ResumeError` when `trials.jsonl` holds anything else."""
         try:
             lines = self.trials_path.read_text().splitlines() if self.trials_path.exists() else []
-            return [TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()]
+            return last_per_trial([TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()])
         except ValueError as e:
             raise ResumeError(f"{self.trials_path} is not valid trial data: {e}") from e
 
     def finished_trial_ids(self) -> set[str]:
-        return {trial.trial_id for trial in self.trials()}
+        """The ids of the done trials: those whose last record is not an `error` (a resume runs the others again)."""
+        return {trial.trial_id for trial in self.trials() if trial.status is not TrialStatus.ERROR}
 
     def append_once(self, trial: TrialResult) -> TrialResult:
-        """Add a trial and make it durable before returning (`fsync`), unless a trial with this `trial_id` is already in
-        the file: then nothing is written and the stored trial is returned (`trial` itself when it was written). Check
-        and write happen under one lock, so two workers that ran the same trial (an orchestrator retry) leave one line.
-        Under the lock no other writer is mid-write, so a last line cut short belongs to a crashed one and is dropped
-        first. Only the lines added since the last call are read."""
+        """Add a trial and make it durable before returning (`fsync`), and return it. Unless a trial with this
+        `trial_id` is already in the file and the last one stored for it is not an `error` (a newer record replaces an
+        `error`, as a new line): then nothing is written and that stored trial is returned. Check and write happen
+        under one lock, so two workers that ran the same trial (an orchestrator retry) leave one line. Under the lock
+        no other writer is mid-write, so a last line cut short belongs to a crashed one and is dropped first. Only the
+        lines added since the last call are read."""
         with locked_log(self.trials_path, self._cursor) as (f, complete):
-            self._cursor.ids |= {i for i in map(_line_trial_id, complete.splitlines()) if isinstance(i, str)}
-            if trial.trial_id in self._cursor.ids:
+            for line in complete.splitlines():
+                data = _line_object(line)
+                if isinstance(data.get("trial_id"), str):
+                    self._cursor.ids.add(data["trial_id"])
+                    if data.get("status") == TrialStatus.ERROR.value:
+                        self._cursor.errors.add(data["trial_id"])
+                    else:
+                        self._cursor.errors.discard(data["trial_id"])
+            if trial.trial_id in self._cursor.ids and trial.trial_id not in self._cursor.errors:
                 f.seek(0)
-                return next(
-                    TrialResult.from_dict(json.loads(line))
-                    for line in f.read().splitlines()
-                    if _line_trial_id(line) == trial.trial_id
+                return TrialResult.from_dict(
+                    [d for d in map(_line_object, f.read().splitlines()) if d.get("trial_id") == trial.trial_id][-1]
                 )
             f.write(json.dumps(trial.to_dict()) + "\n")
             f.flush()
             os.fsync(f.fileno())
             self._cursor.ids.add(trial.trial_id)
+            if trial.status is TrialStatus.ERROR:
+                self._cursor.errors.add(trial.trial_id)
+            else:
+                self._cursor.errors.discard(trial.trial_id)
             return trial
 
     def close(self, finished_at: datetime) -> None:
@@ -208,13 +223,19 @@ class RunWriter:
         atomic_write(self.run_dir / "run.json", json.dumps(self.info.to_dict(), indent=2) + "\n")
 
 
-def _line_trial_id(line: str) -> object:
-    """The `trial_id` of one line of `trials.jsonl`, or None for a line that holds no JSON object with one."""
+def _line_object(line: str) -> dict[str, Any]:
+    """One line of `trials.jsonl` as a dict; empty for a line that holds no JSON object."""
     try:
         data = json.loads(line)
     except ValueError:
-        return None
-    return data.get("trial_id") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def last_per_trial(trials: list[TrialResult]) -> list[TrialResult]:
+    """One trial per `trial_id`: the last one written, placed where its id first appeared."""
+    latest = {t.trial_id: t for t in trials}
+    return list(latest.values())  # a dict keeps the position of a key's first insertion
 
 
 def read_run(run_dir: Path) -> tuple[RunInfo, list[TrialResult]]:
@@ -225,7 +246,7 @@ def read_run(run_dir: Path) -> tuple[RunInfo, list[TrialResult]]:
         info = RunInfo.from_dict(json.loads((run_dir / "run.json").read_text()))
         text = (run_dir / "trials.jsonl").read_text()
         lines = text.splitlines() if text.endswith("\n") else text.splitlines()[:-1]
-        return info, [TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()]
+        return info, last_per_trial([TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()])
     except FileNotFoundError as e:
         raise ResumeError(f"{run_dir} is not a run directory: {e.filename} does not exist") from e
     except OSError as e:  # a file instead of a directory, no permission
@@ -240,9 +261,9 @@ def read_trials(out_dir: Path, warn: Callable[[str], None] = print) -> list[Tria
     trials: list[TrialResult] = []
     for path in sorted(out_dir.glob("*/trials.jsonl")):
         try:
-            trials += [
-                TrialResult.from_dict(json.loads(line)) for line in path.read_text().splitlines() if line.strip()
-            ]
+            trials += last_per_trial(
+                [TrialResult.from_dict(json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
+            )
         except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
             warn(f"warning: {path} skipped, not valid trial data: {e}")
     return trials

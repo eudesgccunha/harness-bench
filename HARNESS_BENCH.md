@@ -1207,11 +1207,16 @@ def build_cmd(template: list[str], model: str, prompt: str) -> list[str]:
     return build_argv(template, model, prompt)
 
 
-def done_keys(results_path: Path) -> set[tuple[Any, ...]]:
+def done_keys(results_path: Path, *, with_errors: bool = False) -> set[tuple[Any, ...]]:
+    """The (task, harness, model, rep) of the rows in `results.jsonl`. A row of an infrastructure error is not done:
+    a resume runs it again (`with_errors` keeps it)."""
     keys = set()
     if results_path.exists():
+        infra = {reason.value for reason in INFRA_REASONS}
+        latest: dict[tuple[Any, ...], bool] = {}
         for obj in json_lines(results_path.read_text()):
-            keys.add((obj["task"], obj["harness"], obj["model"], obj["rep"]))
+            latest[(obj["task"], obj["harness"], obj["model"], obj["rep"])] = obj.get("termination_reason") in infra
+        keys = {key for key, is_error in latest.items() if with_errors or not is_error}
     return keys
 
 
@@ -1638,8 +1643,11 @@ def discard_leftovers(heartbeat_path: Path) -> None:
 def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
     """Write the `results.jsonl` row of every trial of the run that has none: a run killed between the two files."""
     done = done_keys(results_path)
+    recorded = done_keys(results_path, with_errors=True)
     for trial in writer.trials():
-        if (trial.task_id, trial.target.harness, trial.target.model, trial.rep) not in done:
+        key = (trial.task_id, trial.target.harness, trial.target.model, trial.rep)
+        # an `error` trial whose row is an error row is in place; a scored trial needs a row that is not one
+        if key not in (done if trial.scored else recorded):
             locked_append(results_path, json.dumps(row_from_trial(trial)) + "\n")
 
 
@@ -6988,7 +6996,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Self, TextIO
 
-from hbench.core.models import ContractError, Costs, RunInfo, TrialResult
+from hbench.core.models import ContractError, Costs, RunInfo, TrialResult, TrialStatus
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -7040,12 +7048,14 @@ def locked_append(path: Path, text: str) -> None:
 @dataclass
 class LogCursor:
     """What a reader of a line file keeps between calls of `locked_log`: where it stopped, which file that was, and
-    what the caller learned from the lines (`ids`). `fresh` says the last read began at the start of the file."""
+    what the caller learned from the lines (`ids`, and `errors`: the ids whose last line is an `error` trial, which a
+    newer line may still replace). `fresh` says the last read began at the start of the file."""
 
     inode: int | None = None
     offset: int = 0
     fresh: bool = True
     ids: set[str] = field(default_factory=set)
+    errors: set[str] = field(default_factory=set)
 
 
 @contextlib.contextmanager
@@ -7056,7 +7066,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
 
     Only the lines added since the `cursor`'s last read come back, so a long file is not read again for every line.
     A file that shrank or was replaced (another inode) is read from the start: `cursor.fresh` is True and
-    `cursor.ids` is emptied; the caller refills it from the lines it gets."""
+    `cursor.ids` and `cursor.errors` are emptied; the caller refills it from the lines it gets."""
     with path.open("a+") as f, _exclusive(f):
         stat = os.fstat(f.fileno())
         start = cursor.offset if cursor.inode == stat.st_ino and cursor.offset <= stat.st_size else 0
@@ -7068,6 +7078,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
             f.truncate(end)
         if start == 0:
             cursor.ids.clear()
+            cursor.errors.clear()
         cursor.fresh, cursor.inode, cursor.offset = start == 0, stat.st_ino, end
         yield f, complete
 
@@ -7135,35 +7146,47 @@ class RunWriter:
             atomic_write(self.trials_path, text[: text.rfind("\n") + 1])
 
     def trials(self) -> list[TrialResult]:
-        """The trials written so far. Raises `ResumeError` when `trials.jsonl` holds anything else."""
+        """The trials written so far, one per `trial_id`: its last line (a rerun replaces an `error`), in the order
+        of the id's first line. Raises `ResumeError` when `trials.jsonl` holds anything else."""
         try:
             lines = self.trials_path.read_text().splitlines() if self.trials_path.exists() else []
-            return [TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()]
+            return last_per_trial([TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()])
         except ValueError as e:
             raise ResumeError(f"{self.trials_path} is not valid trial data: {e}") from e
 
     def finished_trial_ids(self) -> set[str]:
-        return {trial.trial_id for trial in self.trials()}
+        """The ids of the done trials: those whose last record is not an `error` (a resume runs the others again)."""
+        return {trial.trial_id for trial in self.trials() if trial.status is not TrialStatus.ERROR}
 
     def append_once(self, trial: TrialResult) -> TrialResult:
-        """Add a trial and make it durable before returning (`fsync`), unless a trial with this `trial_id` is already in
-        the file: then nothing is written and the stored trial is returned (`trial` itself when it was written). Check
-        and write happen under one lock, so two workers that ran the same trial (an orchestrator retry) leave one line.
-        Under the lock no other writer is mid-write, so a last line cut short belongs to a crashed one and is dropped
-        first. Only the lines added since the last call are read."""
+        """Add a trial and make it durable before returning (`fsync`), and return it. Unless a trial with this
+        `trial_id` is already in the file and the last one stored for it is not an `error` (a newer record replaces an
+        `error`, as a new line): then nothing is written and that stored trial is returned. Check and write happen
+        under one lock, so two workers that ran the same trial (an orchestrator retry) leave one line. Under the lock
+        no other writer is mid-write, so a last line cut short belongs to a crashed one and is dropped first. Only the
+        lines added since the last call are read."""
         with locked_log(self.trials_path, self._cursor) as (f, complete):
-            self._cursor.ids |= {i for i in map(_line_trial_id, complete.splitlines()) if isinstance(i, str)}
-            if trial.trial_id in self._cursor.ids:
+            for line in complete.splitlines():
+                data = _line_object(line)
+                if isinstance(data.get("trial_id"), str):
+                    self._cursor.ids.add(data["trial_id"])
+                    if data.get("status") == TrialStatus.ERROR.value:
+                        self._cursor.errors.add(data["trial_id"])
+                    else:
+                        self._cursor.errors.discard(data["trial_id"])
+            if trial.trial_id in self._cursor.ids and trial.trial_id not in self._cursor.errors:
                 f.seek(0)
-                return next(
-                    TrialResult.from_dict(json.loads(line))
-                    for line in f.read().splitlines()
-                    if _line_trial_id(line) == trial.trial_id
+                return TrialResult.from_dict(
+                    [d for d in map(_line_object, f.read().splitlines()) if d.get("trial_id") == trial.trial_id][-1]
                 )
             f.write(json.dumps(trial.to_dict()) + "\n")
             f.flush()
             os.fsync(f.fileno())
             self._cursor.ids.add(trial.trial_id)
+            if trial.status is TrialStatus.ERROR:
+                self._cursor.errors.add(trial.trial_id)
+            else:
+                self._cursor.errors.discard(trial.trial_id)
             return trial
 
     def close(self, finished_at: datetime) -> None:
@@ -7174,13 +7197,19 @@ class RunWriter:
         atomic_write(self.run_dir / "run.json", json.dumps(self.info.to_dict(), indent=2) + "\n")
 
 
-def _line_trial_id(line: str) -> object:
-    """The `trial_id` of one line of `trials.jsonl`, or None for a line that holds no JSON object with one."""
+def _line_object(line: str) -> dict[str, Any]:
+    """One line of `trials.jsonl` as a dict; empty for a line that holds no JSON object."""
     try:
         data = json.loads(line)
     except ValueError:
-        return None
-    return data.get("trial_id") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def last_per_trial(trials: list[TrialResult]) -> list[TrialResult]:
+    """One trial per `trial_id`: the last one written, placed where its id first appeared."""
+    latest = {t.trial_id: t for t in trials}
+    return list(latest.values())  # a dict keeps the position of a key's first insertion
 
 
 def read_run(run_dir: Path) -> tuple[RunInfo, list[TrialResult]]:
@@ -7191,7 +7220,7 @@ def read_run(run_dir: Path) -> tuple[RunInfo, list[TrialResult]]:
         info = RunInfo.from_dict(json.loads((run_dir / "run.json").read_text()))
         text = (run_dir / "trials.jsonl").read_text()
         lines = text.splitlines() if text.endswith("\n") else text.splitlines()[:-1]
-        return info, [TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()]
+        return info, last_per_trial([TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()])
     except FileNotFoundError as e:
         raise ResumeError(f"{run_dir} is not a run directory: {e.filename} does not exist") from e
     except OSError as e:  # a file instead of a directory, no permission
@@ -7206,9 +7235,9 @@ def read_trials(out_dir: Path, warn: Callable[[str], None] = print) -> list[Tria
     trials: list[TrialResult] = []
     for path in sorted(out_dir.glob("*/trials.jsonl")):
         try:
-            trials += [
-                TrialResult.from_dict(json.loads(line)) for line in path.read_text().splitlines() if line.strip()
-            ]
+            trials += last_per_trial(
+                [TrialResult.from_dict(json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
+            )
         except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
             warn(f"warning: {path} skipped, not valid trial data: {e}")
     return trials
@@ -20972,7 +21001,7 @@ from unittest import mock
 import fixtures
 import harness_bench as hb
 from hbench import results
-from hbench.core.convert import row_from_trial, trial_from_row
+from hbench.core.convert import row_from_trial, trial_from_row, trials_from_rows
 from hbench.core.ids import trial_id
 from hbench.core.models import RunInfo, TrialStatus
 from hbench.results import (
@@ -21075,6 +21104,32 @@ class RunWriterResumeTests(unittest.TestCase):
         for t in trials:
             writer.append_once(t)
         return writer
+
+    def test_append_once_replaces_error_only(self) -> None:
+        out = fixtures.tmpdir(self)
+        err = trial(trial_id="1" * 16, status=TrialStatus.ERROR)
+        passed = trial(trial_id="1" * 16, status=TrialStatus.PASSED)
+        writer = self.make(out, err)
+        self.assertEqual(writer.finished_trial_ids(), set())
+        self.assertIs(writer.append_once(passed), passed)
+        self.assertEqual((writer.trials(), writer.finished_trial_ids()), ([passed], {"1" * 16}))
+        again = trial(trial_id="1" * 16, status=TrialStatus.FAILED)
+        self.assertEqual(writer.append_once(again), passed)
+        self.assertEqual(len(writer.trials_path.read_text().splitlines()), 2)
+        other = RunWriter.open_existing(out, "a" * 32)  # a fresh cursor reads the whole file
+        self.assertEqual(other.append_once(again), passed)
+
+    def test_a_later_error_replaces_an_earlier_error_and_readers_see_the_last_line_once(self) -> None:
+        out = fixtures.tmpdir(self)
+        first = trial(trial_id="1" * 16, status=TrialStatus.ERROR, latency_s=1.0)
+        second = trial(trial_id="1" * 16, status=TrialStatus.ERROR, latency_s=2.0)
+        other = trial(trial_id="2" * 16, rep=2)
+        writer = self.make(out, first, other)
+        self.assertIs(writer.append_once(second), second)
+        self.assertEqual(writer.trials(), [second, other])
+        _, read = results.read_run(writer.run_dir)
+        self.assertEqual(read, [second, other])
+        self.assertEqual(results.read_trials(out), [second, other])
 
     def test_open_existing_keeps_the_run_and_appends_to_its_trials(self) -> None:
         out = fixtures.tmpdir(self)
@@ -21540,6 +21595,74 @@ class ResumeRunTests(RunTestCase):
             (after.run_id, after.targets, after.started_at), (before.run_id, before.targets, before.started_at)
         )
         self.assertIsNotNone(after.finished_at)
+
+    def error_then_pass(self) -> Path:
+        """A run whose only trial ended in a rate limit (no retry), and a flag that lets the next agent run pass."""
+        flag, counts = self.base / "once.flag", self.base / "runs.txt"
+        self.counts = counts
+        for h in self.cfg["harnesses"].values():
+            h["env"].update({"FAKE_RUN_COUNT_FILE": str(counts), "FAKE_ONCE_FLAG": str(flag)})
+        self.cfg["matrix"] = [{"harness": "claude", "model": "rate-limit-once"}]
+        with mock.patch.object(hb, "MAX_INFRA_RETRIES", 0):
+            run_dir = self.first_run()
+        self.assertEqual([t["status"] for t in self.trials(run_dir)], ["error"])
+        return run_dir
+
+    def test_resume_reruns_error_trial(self) -> None:
+        run_dir = self.error_then_pass()
+        out = self.cmd_run(resume=run_dir.name)
+        self.assertEqual(
+            (out.count("run   "), out.count("skip  "), len(self.counts.read_text().splitlines())), (1, 0, 2)
+        )
+        lines = self.trials(run_dir)
+        self.assertEqual([t["status"] for t in lines], ["error", "passed"])  # append-only: a new line, same id
+        self.assertEqual(len({t["trial_id"] for t in lines}), 1)
+        stored = RunWriter.open_existing(self.base / "results", run_dir.name).trials()
+        self.assertEqual([t.status for t in stored], [TrialStatus.PASSED])
+        self.assertEqual(len(rows_of(self.base)), 2)
+        again = self.cmd_run(resume=run_dir.name)
+        self.assertEqual((again.count("run   "), len(self.trials(run_dir))), (0, 2))
+
+    def test_resume_keeps_passed_trial(self) -> None:
+        self.cfg["matrix"] = [{"harness": "claude", "model": "fix"}]
+        run_dir = self.first_run()
+        before = (run_dir / "trials.jsonl").read_text()
+        out = self.cmd_run(resume=run_dir.name)
+        self.assertEqual(
+            (out.count("run   "), out.count("skip  "), (run_dir / "trials.jsonl").read_text()), (0, 1, before)
+        )
+
+    def test_report_counts_rerun_trial_once(self) -> None:
+        run_dir = self.error_then_pass()
+        self.cmd_run(resume=run_dir.name)
+        rows = rows_of(self.base)
+        self.assertEqual((len(rows), rows[0]["termination_reason"]), (2, "rate_limit"))
+        fixtures.call_quiet(hb.cmd_report, args(), self.cfg, self.base)
+        summary = (self.base / "results" / "summary.md").read_text()
+        self.assertIn("1/1", summary)
+        self.assertNotIn("0/1", summary)
+        self.assertEqual([t.status for t in trials_from_rows(rows)], [TrialStatus.PASSED])
+
+    def test_an_error_trial_that_errors_again_gets_one_legacy_row_per_record(self) -> None:
+        run_dir = self.error_then_pass()
+        (self.base / "once.flag").unlink()  # the agent rate-limits again on the rerun
+        with mock.patch.object(hb, "MAX_INFRA_RETRIES", 0):
+            self.cmd_run(resume=run_dir.name)
+        self.assertEqual([t["status"] for t in self.trials(run_dir)], ["error", "error"])
+        self.assertEqual(len(rows_of(self.base)), 2)
+        writer = RunWriter.open_existing(self.base / "results", run_dir.name)
+        hb.restore_legacy_rows(writer, self.base / "results" / "results.jsonl")  # nothing is missing
+        self.assertEqual(len(rows_of(self.base)), 2)
+
+    def test_restore_legacy_rows_uses_the_last_record_of_a_trial(self) -> None:
+        run_dir = self.error_then_pass()
+        self.cmd_run(resume=run_dir.name)
+        results_path = self.base / "results" / "results.jsonl"
+        results_path.write_text(results_path.read_text().splitlines(keepends=True)[0])  # only the error row survived
+        writer = RunWriter.open_existing(self.base / "results", run_dir.name)
+        hb.restore_legacy_rows(writer, results_path)
+        rows = rows_of(self.base)
+        self.assertEqual([("termination_reason" in r, r["passed"]) for r in rows], [(True, False), (False, True)])
 
 
 class KillAndResumeTests(unittest.TestCase):

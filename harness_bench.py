@@ -750,11 +750,16 @@ def build_cmd(template: list[str], model: str, prompt: str) -> list[str]:
     return build_argv(template, model, prompt)
 
 
-def done_keys(results_path: Path) -> set[tuple[Any, ...]]:
+def done_keys(results_path: Path, *, with_errors: bool = False) -> set[tuple[Any, ...]]:
+    """The (task, harness, model, rep) of the rows in `results.jsonl`. A row of an infrastructure error is not done:
+    a resume runs it again (`with_errors` keeps it)."""
     keys = set()
     if results_path.exists():
+        infra = {reason.value for reason in INFRA_REASONS}
+        latest: dict[tuple[Any, ...], bool] = {}
         for obj in json_lines(results_path.read_text()):
-            keys.add((obj["task"], obj["harness"], obj["model"], obj["rep"]))
+            latest[(obj["task"], obj["harness"], obj["model"], obj["rep"])] = obj.get("termination_reason") in infra
+        keys = {key for key, is_error in latest.items() if with_errors or not is_error}
     return keys
 
 
@@ -1181,8 +1186,11 @@ def discard_leftovers(heartbeat_path: Path) -> None:
 def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
     """Write the `results.jsonl` row of every trial of the run that has none: a run killed between the two files."""
     done = done_keys(results_path)
+    recorded = done_keys(results_path, with_errors=True)
     for trial in writer.trials():
-        if (trial.task_id, trial.target.harness, trial.target.model, trial.rep) not in done:
+        key = (trial.task_id, trial.target.harness, trial.target.model, trial.rep)
+        # an `error` trial whose row is an error row is in place; a scored trial needs a row that is not one
+        if key not in (done if trial.scored else recorded):
             locked_append(results_path, json.dumps(row_from_trial(trial)) + "\n")
 
 

@@ -1,5 +1,6 @@
 """Tests for `hbench.decide`: recommend, the target file and the CI gate (trials are built in memory)."""
 
+import hashlib
 import json
 import unittest
 from datetime import UTC, datetime
@@ -27,6 +28,9 @@ def make(
     """One trial; `cost=None` is an unknown cost."""
     costs = Costs() if cost is None else Costs(price_table=cost)
     return trial(
+        trial_id=hashlib.sha256(f"{harness}/{model}/{task}/{rep}".encode()).hexdigest()[
+            :16
+        ],  # one id per trial: readers keep the last line of an id
         target=target(harness=harness, model=model),
         task_id=task,
         rep=rep,
@@ -39,6 +43,7 @@ def make(
 def null_trial(task: str = "suite/a", harness: str = "null") -> TrialResult:
     """What the `null` harness records: zero tokens, a real 0.0 cost and a real 0 tool calls."""
     return trial(
+        trial_id=hashlib.sha256(f"null/{harness}/{task}".encode()).hexdigest()[:16],
         target=target(harness=harness, model="none" if harness == "null" else "m"),
         task_id=task,
         status=TrialStatus.FAILED,

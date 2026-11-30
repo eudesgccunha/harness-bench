@@ -19,7 +19,7 @@ from unittest import mock
 import fixtures
 import harness_bench as hb
 from hbench import results
-from hbench.core.convert import row_from_trial, trial_from_row
+from hbench.core.convert import row_from_trial, trial_from_row, trials_from_rows
 from hbench.core.ids import trial_id
 from hbench.core.models import RunInfo, TrialStatus
 from hbench.results import (
@@ -122,6 +122,32 @@ class RunWriterResumeTests(unittest.TestCase):
         for t in trials:
             writer.append_once(t)
         return writer
+
+    def test_append_once_replaces_error_only(self) -> None:
+        out = fixtures.tmpdir(self)
+        err = trial(trial_id="1" * 16, status=TrialStatus.ERROR)
+        passed = trial(trial_id="1" * 16, status=TrialStatus.PASSED)
+        writer = self.make(out, err)
+        self.assertEqual(writer.finished_trial_ids(), set())
+        self.assertIs(writer.append_once(passed), passed)
+        self.assertEqual((writer.trials(), writer.finished_trial_ids()), ([passed], {"1" * 16}))
+        again = trial(trial_id="1" * 16, status=TrialStatus.FAILED)
+        self.assertEqual(writer.append_once(again), passed)
+        self.assertEqual(len(writer.trials_path.read_text().splitlines()), 2)
+        other = RunWriter.open_existing(out, "a" * 32)  # a fresh cursor reads the whole file
+        self.assertEqual(other.append_once(again), passed)
+
+    def test_a_later_error_replaces_an_earlier_error_and_readers_see_the_last_line_once(self) -> None:
+        out = fixtures.tmpdir(self)
+        first = trial(trial_id="1" * 16, status=TrialStatus.ERROR, latency_s=1.0)
+        second = trial(trial_id="1" * 16, status=TrialStatus.ERROR, latency_s=2.0)
+        other = trial(trial_id="2" * 16, rep=2)
+        writer = self.make(out, first, other)
+        self.assertIs(writer.append_once(second), second)
+        self.assertEqual(writer.trials(), [second, other])
+        _, read = results.read_run(writer.run_dir)
+        self.assertEqual(read, [second, other])
+        self.assertEqual(results.read_trials(out), [second, other])
 
     def test_open_existing_keeps_the_run_and_appends_to_its_trials(self) -> None:
         out = fixtures.tmpdir(self)
@@ -587,6 +613,74 @@ class ResumeRunTests(RunTestCase):
             (after.run_id, after.targets, after.started_at), (before.run_id, before.targets, before.started_at)
         )
         self.assertIsNotNone(after.finished_at)
+
+    def error_then_pass(self) -> Path:
+        """A run whose only trial ended in a rate limit (no retry), and a flag that lets the next agent run pass."""
+        flag, counts = self.base / "once.flag", self.base / "runs.txt"
+        self.counts = counts
+        for h in self.cfg["harnesses"].values():
+            h["env"].update({"FAKE_RUN_COUNT_FILE": str(counts), "FAKE_ONCE_FLAG": str(flag)})
+        self.cfg["matrix"] = [{"harness": "claude", "model": "rate-limit-once"}]
+        with mock.patch.object(hb, "MAX_INFRA_RETRIES", 0):
+            run_dir = self.first_run()
+        self.assertEqual([t["status"] for t in self.trials(run_dir)], ["error"])
+        return run_dir
+
+    def test_resume_reruns_error_trial(self) -> None:
+        run_dir = self.error_then_pass()
+        out = self.cmd_run(resume=run_dir.name)
+        self.assertEqual(
+            (out.count("run   "), out.count("skip  "), len(self.counts.read_text().splitlines())), (1, 0, 2)
+        )
+        lines = self.trials(run_dir)
+        self.assertEqual([t["status"] for t in lines], ["error", "passed"])  # append-only: a new line, same id
+        self.assertEqual(len({t["trial_id"] for t in lines}), 1)
+        stored = RunWriter.open_existing(self.base / "results", run_dir.name).trials()
+        self.assertEqual([t.status for t in stored], [TrialStatus.PASSED])
+        self.assertEqual(len(rows_of(self.base)), 2)
+        again = self.cmd_run(resume=run_dir.name)
+        self.assertEqual((again.count("run   "), len(self.trials(run_dir))), (0, 2))
+
+    def test_resume_keeps_passed_trial(self) -> None:
+        self.cfg["matrix"] = [{"harness": "claude", "model": "fix"}]
+        run_dir = self.first_run()
+        before = (run_dir / "trials.jsonl").read_text()
+        out = self.cmd_run(resume=run_dir.name)
+        self.assertEqual(
+            (out.count("run   "), out.count("skip  "), (run_dir / "trials.jsonl").read_text()), (0, 1, before)
+        )
+
+    def test_report_counts_rerun_trial_once(self) -> None:
+        run_dir = self.error_then_pass()
+        self.cmd_run(resume=run_dir.name)
+        rows = rows_of(self.base)
+        self.assertEqual((len(rows), rows[0]["termination_reason"]), (2, "rate_limit"))
+        fixtures.call_quiet(hb.cmd_report, args(), self.cfg, self.base)
+        summary = (self.base / "results" / "summary.md").read_text()
+        self.assertIn("1/1", summary)
+        self.assertNotIn("0/1", summary)
+        self.assertEqual([t.status for t in trials_from_rows(rows)], [TrialStatus.PASSED])
+
+    def test_an_error_trial_that_errors_again_gets_one_legacy_row_per_record(self) -> None:
+        run_dir = self.error_then_pass()
+        (self.base / "once.flag").unlink()  # the agent rate-limits again on the rerun
+        with mock.patch.object(hb, "MAX_INFRA_RETRIES", 0):
+            self.cmd_run(resume=run_dir.name)
+        self.assertEqual([t["status"] for t in self.trials(run_dir)], ["error", "error"])
+        self.assertEqual(len(rows_of(self.base)), 2)
+        writer = RunWriter.open_existing(self.base / "results", run_dir.name)
+        hb.restore_legacy_rows(writer, self.base / "results" / "results.jsonl")  # nothing is missing
+        self.assertEqual(len(rows_of(self.base)), 2)
+
+    def test_restore_legacy_rows_uses_the_last_record_of_a_trial(self) -> None:
+        run_dir = self.error_then_pass()
+        self.cmd_run(resume=run_dir.name)
+        results_path = self.base / "results" / "results.jsonl"
+        results_path.write_text(results_path.read_text().splitlines(keepends=True)[0])  # only the error row survived
+        writer = RunWriter.open_existing(self.base / "results", run_dir.name)
+        hb.restore_legacy_rows(writer, results_path)
+        rows = rows_of(self.base)
+        self.assertEqual([("termination_reason" in r, r["passed"]) for r in rows], [(True, False), (False, True)])
 
 
 class KillAndResumeTests(unittest.TestCase):
