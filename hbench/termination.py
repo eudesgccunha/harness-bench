@@ -4,18 +4,20 @@ Unknown causes of failure are `HARNESS_CRASH`, never an infra reason: only a rec
 provider/rate-limit signature may mark a trial as an infra error.
 """
 
+import re
+
 from hbench.core.models import TerminationReason
 
-RATE_LIMIT_MARKERS: tuple[str, ...] = ("429", "rate limit", "rate_limit", "quota")
-PROVIDER_MARKERS: tuple[str, ...] = (
-    "502",
-    "503",
-    "504",
-    "overloaded",
-    "connection reset",
-    "service unavailable",
+STDOUT_TAIL_CHARS = 4096  # an agent's stdout is long and quotes code and ids: only its end can carry the failure
+
+# Numeric HTTP codes are read from stderr only, as whole words: in stdout they are token counts and ids.
+RATE_LIMIT_CODES = re.compile(r"\b429\b")
+PROVIDER_CODES = re.compile(r"\b50[234]\b")
+RATE_LIMIT_PHRASES = re.compile(r"too many requests|rate[ _-]limit|quota")
+PROVIDER_PHRASES = re.compile(
+    r"bad gateway|gateway time-?out|service unavailable|overloaded|connection reset"
 )
-CONTEXT_MARKERS: tuple[str, ...] = ("context length", "context window", "maximum context")
+CONTEXT_PHRASES = re.compile(r"context length|context window|maximum context")
 
 
 def classify_agent(
@@ -32,12 +34,13 @@ def classify_agent(
         return hint
     if rc == 0:
         return TerminationReason.NONE
-    text = f"{stderr}\n{stdout}".lower()
-    for markers, reason in (
-        (RATE_LIMIT_MARKERS, TerminationReason.RATE_LIMIT),
-        (PROVIDER_MARKERS, TerminationReason.PROVIDER_ERROR),
-        (CONTEXT_MARKERS, TerminationReason.CONTEXT_OVERFLOW),
+    err = stderr.lower()
+    text = f"{err}\n{stdout[-STDOUT_TAIL_CHARS:].lower()}"
+    for codes, phrases, reason in (
+        (RATE_LIMIT_CODES, RATE_LIMIT_PHRASES, TerminationReason.RATE_LIMIT),
+        (PROVIDER_CODES, PROVIDER_PHRASES, TerminationReason.PROVIDER_ERROR),
+        (None, CONTEXT_PHRASES, TerminationReason.CONTEXT_OVERFLOW),
     ):
-        if any(marker in text for marker in markers):
+        if (codes is not None and codes.search(err)) or phrases.search(text):
             return reason
     return TerminationReason.HARNESS_CRASH
