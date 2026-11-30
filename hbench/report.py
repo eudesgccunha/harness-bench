@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from hbench.calibration import MIN_KAPPA, MIN_LABELS, Calibration, calibration_status
-from hbench.core.models import CostSource, TrialResult, TrialStatus
+from hbench.core.models import CostSource, TerminationReason, TrialResult, TrialStatus
 from hbench.stats import (
     MAX_RUNS,
     Interval,
@@ -499,6 +499,26 @@ def _no_scored_lines(trials: Sequence[TrialResult]) -> list[str]:
     return ["", "## No scored trials", ""] + [f"- {h}/{m}: {n} error trial(s)" for h, m, n in pairs]
 
 
+def _failure_reason_lines(trials: Sequence[TrialResult]) -> list[str]:
+    """`## Failure reasons`: trials per target and `termination_reason`, errors and failures alike (ADR 0014).
+    Empty when no trial has a reason other than `none`."""
+    counts = Counter(
+        (t.target.harness, t.target.model, t.termination_reason.value)
+        for t in trials
+        if t.termination_reason not in (None, TerminationReason.NONE)
+    )
+    if not counts:
+        return []
+    return [
+        "",
+        "## Failure reasons",
+        "",
+        "| Harness | Model | Reason | Trials |",
+        "|---|---|---|---|",
+        *(f"| {h} | {m} | {reason} | {n} |" for (h, m, reason), n in sorted(counts.items())),
+    ]
+
+
 def render_markdown(
     table: Sequence[Mapping[str, Any]],
     trials: Sequence[TrialResult],
@@ -527,6 +547,7 @@ def render_markdown(
     ]
     lines += [_table_line(i, t) for i, t in enumerate(table, 1)]
     unscored = _no_scored_lines(trials)
+    reasons = _failure_reason_lines(trials)
     trials = [t for t in trials if t.scored]
     bad = [t for t in table if t["parse_failures"]]
     if bad:
@@ -544,6 +565,7 @@ def render_markdown(
     lines += _repetitions_lines(table, trials, target_ci_width)
     lines += _per_task_lines(table, trials)
     lines += _suite_kind_lines(table, trials, suite_kinds or {})
+    lines += reasons
     lines += _judge_lines(judged, calibration)
     lines += unscored
     return "\n".join(lines) + "\n"

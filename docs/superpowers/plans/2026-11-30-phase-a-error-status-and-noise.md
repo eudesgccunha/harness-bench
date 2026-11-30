@@ -29,7 +29,7 @@
 - A grader that times out stays `timeout`; only a judge or provider failure in a grader is `error`. (Task 3)
 - Resume of a run holding an `error` trial: it reruns, and the report counts the new record once, not both. (Task 5)
 - Tasks with a single rep inside a multi-rep run: skipped by `rerun_disagreement`, and they do not count toward the 20-task minimum. (Task 6)
-- Cost of discarded retry attempts is not recorded (ADR 0014 keeps the last attempt only); the gateway still bills it, and `reconcile` is where it shows. Not changed here.
+- Cost of discarded retry attempts is not recorded (ADR 0014 keeps the last attempt only); the gateway still bills it, it is not recorded, and `reconcile` does not attribute it. Not changed here.
 
 ---
 
@@ -74,7 +74,7 @@
 - Consumes: `TerminationReason`, `INFRA_REASONS` (Task 1).
 - Produces: `classify_agent(rc: int, timed_out: bool, stdout: str, stderr: str, hint: TerminationReason | None = None) -> TerminationReason`.
   - Order: `timed_out` → `AGENT_TIMEOUT`; a non-`None` `hint` → the hint; `rc == 0` → `NONE`; text of `stderr` then `stdout` (case-insensitive) matching `("429", "rate limit", "rate_limit", "quota")` → `RATE_LIMIT`; `("502", "503", "504", "overloaded", "connection reset", "service unavailable")` → `PROVIDER_ERROR`; `("context length", "context window", "maximum context")` → `CONTEXT_OVERFLOW`; any other non-zero `rc` → `HARNESS_CRASH`.
-  - Patterns are module constants (`RATE_LIMIT_MARKERS`, `PROVIDER_MARKERS`, `CONTEXT_MARKERS`), tuples of lowercase strings.
+  - Patterns are module constants (compiled regexes: codes and phrases per reason) over stderr and the stdout tail.
   - `HarnessRunner` may define `termination_hint(self, stdout: str, stderr: str, rc: int) -> TerminationReason | None`; the engine reads it with `getattr`, so plugin runners without it keep working. `TemplateRunner.termination_hint` returns `None`.
 
 - [ ] **Step 1: Write failing tests** in `tests/test_termination.py`:

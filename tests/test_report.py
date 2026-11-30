@@ -10,7 +10,7 @@ from typing import Any
 import fixtures
 from hbench.core.convert import trials_from_rows
 from hbench.calibration import Calibration
-from hbench.core.models import Costs, GraderResult, TrialStatus
+from hbench.core.models import Costs, GraderResult, TerminationReason, TrialStatus
 from hbench.report import (
     aggregate,
     task_discrimination,
@@ -531,6 +531,44 @@ class ErrorTrialTests(unittest.TestCase):
         trials = self.make([TrialStatus.ERROR])
         self.assertEqual(aggregate(trials, "auto"), [])
         self.assertIn("## No scored trials", render_markdown([], trials, "auto", NOW))
+
+
+class FailureReasonTests(unittest.TestCase):
+    @staticmethod
+    def one(harness: str, task: str, status: TrialStatus, reason: TerminationReason | None) -> Any:
+        return trial(
+            target=target(harness=harness, model="m"), task_id=task, status=status, termination_reason=reason
+        )
+
+    def render(self, trials: list[Any]) -> str:
+        return render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
+
+    def test_counts_per_target_and_reason_sorted(self) -> None:
+        T, S = TerminationReason, TrialStatus
+        trials = [
+            self.one("b", "t1", S.PASSED, None),
+            self.one("b", "t2", S.ERROR, T.RATE_LIMIT),
+            self.one("b", "t3", S.ERROR, T.RATE_LIMIT),
+            self.one("b", "t4", S.FAILED, T.HARNESS_CRASH),
+            self.one("a", "t1", S.PASSED, T.NONE),
+            self.one("a", "t2", S.FAILED, T.CONTEXT_OVERFLOW),
+        ]
+        md = self.render(trials)
+        section = md.split("## Failure reasons\n", 1)[1].strip().split("\n\n")[0]
+        self.assertEqual(
+            section.splitlines(),
+            [
+                "| Harness | Model | Reason | Trials |",
+                "|---|---|---|---|",
+                "| a | m | context_overflow | 1 |",
+                "| b | m | harness_crash | 1 |",
+                "| b | m | rate_limit | 2 |",
+            ],
+        )
+
+    def test_no_section_without_a_reason(self) -> None:
+        md = self.render([self.one("a", "t1", TrialStatus.PASSED, None), self.one("a", "t2", TrialStatus.FAILED, TerminationReason.NONE)])
+        self.assertNotIn("Failure reasons", md)
 
 
 class NoiseColumnTests(unittest.TestCase):
