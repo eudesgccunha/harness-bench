@@ -107,7 +107,8 @@ def _add_noise_margin(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=DEFAULT_NOISE_MARGIN_PP,
         metavar="PP",
-        help="percentage points a difference may exceed the rerun noise and still count as within it (default 3)",
+        help="percentage points a difference may exceed the rerun noise and still count as within it "
+        f"(default {DEFAULT_NOISE_MARGIN_PP:g})",
     )
 
 

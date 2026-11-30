@@ -46,6 +46,10 @@ def convert(row: dict[str, Any], **kw: Any) -> TrialResult:
 
 
 class TrialFromRowTests(unittest.TestCase):
+    def test_an_infra_reason_beats_the_agent_timeout_in_the_status(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, agent_timed_out=True, termination_reason="rate_limit")
+        self.assertEqual(convert(row).status, TrialStatus.ERROR)
+
     def test_minimal_pre_phase_1_row_converts(self) -> None:
         t = convert(MINIMAL_ROW)
         self.assertEqual(
@@ -546,10 +550,6 @@ class ReconcileContractTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TerminationReasonRowTests(unittest.TestCase):
     def test_row_with_infra_reason_is_error(self) -> None:
         row = dict(MINIMAL_ROW, passed=False, termination_reason="rate_limit")
@@ -587,3 +587,7 @@ class TerminationReasonRowTests(unittest.TestCase):
         t = trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")], warn=warnings.append)[0]
         self.assertEqual((t.status, t.termination_reason, len(warnings)), (TrialStatus.PASSED, None, 1))
         self.assertIsNone(trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")])[0].termination_reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

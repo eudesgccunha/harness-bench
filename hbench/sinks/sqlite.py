@@ -181,8 +181,12 @@ class SqliteSink:
         db.executescript(schema)
         columns = {row[1] for row in db.execute("PRAGMA table_info(trials)")}
         if "termination_reason" not in columns:  # a database made before the column existed keeps its rows
-            with db:
-                db.execute("ALTER TABLE trials ADD COLUMN termination_reason TEXT")
+            try:
+                with db:
+                    db.execute("ALTER TABLE trials ADD COLUMN termination_reason TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another process added it since the check: done
+                    raise
         with db:
             db.execute(_UPSERT_RUN, run_row(info))
 

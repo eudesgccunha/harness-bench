@@ -626,10 +626,6 @@ class TrialSpecTests(unittest.TestCase):
         self.assertEqual(TrialSpec.from_dict(d).schema_version, "1.3.0")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TerminationReasonTests(unittest.TestCase):
     def test_termination_reason_round_trips(self) -> None:
         t = trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
@@ -665,3 +661,7 @@ class TerminationReasonTests(unittest.TestCase):
                 TerminationReason.GRADER_ERROR,
             },
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -617,12 +617,14 @@ def render_comparison(cmp: Comparison) -> str:
             f"| {fmt_money(b['cost_per_solved'])} "
             f"| {'n/a' if delta_cost is None else f'{delta_cost:+.4f}'} |"
         )
-    lines += [
+    notes = [
         f"- {_name(row['harness'], row['model'])}: difference within rerun noise "
         f"(cross {row['cross_disagreement']:.0%}, rerun {row['rerun_disagreement']:.0%})"
         for row in cmp.targets
         if row["within_noise"]
     ]
+    if notes:
+        lines += ["", *notes]
     lines += ["", "## Regressions", ""]
     lines += [
         f"- {_name(r['harness'], r['model'])}: b={r['b']} passed in A and failed in B, c={r['c']} the reverse, "

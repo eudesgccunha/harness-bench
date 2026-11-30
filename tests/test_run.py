@@ -573,10 +573,6 @@ class CmdReportTests(unittest.TestCase):
         self.assertIn("| a | 1/1 | - |", (self.base / "results" / "summary.md").read_text())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class InfraRetryTests(RunTestCase):
     """An infrastructure failure of the agent is run again, then recorded as an `error` trial (ADR 0014)."""
 
@@ -693,6 +689,7 @@ class InfraRetryTests(RunTestCase):
         trials = trials_of(self.base)
         self.assertEqual([(t["status"], t["termination_reason"]) for t in trials], [("error", "container_start")] * 2)
         self.assertEqual(self.agent_runs(), 0)
+        self.assertEqual(failing.create.call_count, 2 * (1 + hb.MAX_INFRA_RETRIES))  # each trial is retried
 
 
 class GradeTrialInfraTests(unittest.TestCase):
@@ -713,3 +710,7 @@ class GradeTrialInfraTests(unittest.TestCase):
         self.assertEqual(
             (passed, [r.passed for r in results], infra), (False, [False], [TerminationReason.GRADER_ERROR])
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

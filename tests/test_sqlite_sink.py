@@ -179,6 +179,43 @@ class TerminationReasonTests(SqliteTestCase):
         self.assertEqual(self.db().execute("SELECT grader FROM grader_results").fetchall(), [("hidden_tests",)])
 
 
+class MigrationRaceTests(SqliteTestCase):
+    def test_a_column_added_by_another_process_is_not_an_error(self) -> None:
+        real_connect = sqlite3.connect
+
+        class Racing:
+            """The column check misses the column that is already there, as when another process just added it."""
+
+            def __init__(self, db: sqlite3.Connection) -> None:
+                self.db = db
+
+            def __enter__(self) -> sqlite3.Connection:
+                return self.db.__enter__()
+
+            def __exit__(self, *exc: object) -> object:
+                return self.db.__exit__(*exc)
+
+            def execute(self, sql: str, *params: object) -> sqlite3.Cursor:
+                if sql.startswith("PRAGMA table_info"):
+                    sql = "SELECT 1, 2 WHERE 0"
+                return self.db.execute(sql, *params)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self.db, name)
+
+        with mock.patch.object(sqlite3, "connect", lambda *a, **k: Racing(real_connect(*a, **k))):
+            self.sink.open(make_info())
+        self.sink.close(make_info())
+        self.assertEqual(self.count("runs"), 1)
+
+    def test_opening_twice_keeps_the_column_once(self) -> None:
+        for _ in range(2):
+            self.sink.open(make_info())
+            self.sink.close(make_info())
+        columns = [r[1] for r in self.db().execute("PRAGMA table_info(trials)")]
+        self.assertEqual(columns.count("termination_reason"), 1)
+
+
 class ScorecardTests(SqliteTestCase):
     """Two targets, two tasks, two reps each. `good` always passes at $0.5 a trial; `flaky` passes `a` once and never
     `b`, and the cost of one of its trials is unknown."""

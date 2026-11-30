@@ -685,6 +685,9 @@ class NoiseTests(unittest.TestCase):
         self.assertAlmostEqual(row["rerun_disagreement"], 0.22)
         self.assertIs(row["within_noise"], True)
         self.assertIn("- x/m: difference within rerun noise (cross 24%, rerun 22%)", decide.render_comparison(cmp))
+        lines = decide.render_comparison(cmp).splitlines()
+        i = next(n for n, line in enumerate(lines) if "within rerun noise" in line)
+        self.assertEqual((lines[i - 1], lines[i - 2].startswith("|")), ("", True))  # the note is apart from the table
         self.assertTrue(cmp.has_regression)  # McNemar still decides; the note sits beside it
         self.assertEqual(cmp.to_dict()["targets"][0]["within_noise"], True)
 
