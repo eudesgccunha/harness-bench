@@ -10,6 +10,9 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench.core.models import TerminationReason
+from hbench.judge import JudgeError
+from hbench.sandboxes import SandboxError
 from hbench.core.ids import sha256_json
 
 
@@ -572,3 +575,109 @@ class CmdReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InfraRetryTests(RunTestCase):
+    """An infrastructure failure of the agent is run again, then recorded as an `error` trial (ADR 0014)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.counts = self.base / "runs.txt"
+        self.flag = self.base / "once.flag"
+        for h in self.cfg["harnesses"].values():
+            h["env"].update({"FAKE_RUN_COUNT_FILE": str(self.counts), "FAKE_ONCE_FLAG": str(self.flag)})
+        self.task = self.cfg["tasks"][0]
+
+    def run_with(self, model: str) -> list[dict[str, Any]]:
+        self.cfg["matrix"] = [{"harness": "claude", "model": model}]
+        out = fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
+        self.out = out
+        return trials_of(self.base)
+
+    def agent_runs(self) -> int:
+        return len(self.counts.read_text().splitlines()) if self.counts.exists() else 0
+
+    def test_rate_limited_agent_is_retried_then_recorded_as_error(self) -> None:
+        (trial,) = self.run_with("rate-limit")
+        self.assertEqual(
+            (trial["status"], trial["termination_reason"], self.agent_runs()),
+            ("error", "rate_limit", 1 + hb.MAX_INFRA_RETRIES),
+        )
+        self.assertEqual(self.out.count("retry "), hb.MAX_INFRA_RETRIES)
+        (row,) = rows_of(self.base)
+        self.assertEqual((row["passed"], row["termination_reason"]), (False, "rate_limit"))
+
+    def test_error_then_success_records_the_success(self) -> None:
+        (trial,) = self.run_with("rate-limit-once")
+        self.assertEqual((trial["status"], self.agent_runs()), ("passed", 2))
+        self.assertNotIn("termination_reason", rows_of(self.base)[0])
+
+    def test_a_trial_that_passed_is_never_an_infrastructure_error(self) -> None:
+        fixed = fixtures.FIXED_FIZZBUZZ
+        code = f"import sys; open('fizzbuzz.py', 'w').write({fixed!r}); print('429', file=sys.stderr); sys.exit(1)"
+        self.cfg["harnesses"]["claude"]["command"] = [fixtures.PY, "-c", code]
+        (trial,) = self.run_with("fix")
+        self.assertEqual(trial["status"], "passed")
+        self.assertNotIn("termination_reason", rows_of(self.base)[0])
+
+    def test_unknown_crash_is_failed_not_error(self) -> None:
+        (trial,) = self.run_with("crash")
+        self.assertEqual(
+            (trial["status"], trial["termination_reason"], self.agent_runs()), ("failed", "harness_crash", 1)
+        )
+
+    def test_judge_failure_is_grader_error(self) -> None:
+        (self.base / "rubrics").mkdir()
+        (self.base / "rubrics" / "q.json").write_text('{"id": "q", "version": "1", "criteria": "fine"}')
+        self.task.pop("test"), self.task.pop("hidden_tests")
+        self.task["graders"] = [{"type": "llm_rubric", "file": "fizzbuzz.py", "rubric": "rubrics/q.json"}]
+        self.cfg["judge"] = {"base_url": "https://gw.example.com", "api_key": "${JUDGE_KEY}", "model": "m"}
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("the judge request failed")
+        with (
+            mock.patch.dict("os.environ", {"JUDGE_KEY": fixtures.fake_secret("judge")}),
+            mock.patch.object(hb, "make_judge", return_value=judge),
+        ):
+            (trial,) = self.run_with("fix")
+        self.assertEqual((trial["status"], trial["termination_reason"]), ("error", "grader_error"))
+        self.assertEqual([g["passed"] for g in trial["graders"]], [False])
+        self.assertEqual(self.agent_runs(), 1 + hb.MAX_INFRA_RETRIES)  # the agent runs again with the judge
+
+    def test_grader_timeout_stays_timeout(self) -> None:
+        self.task["test"] = f"{fixtures.PY} -c 'import time; time.sleep(60)'"
+        self.task["test_timeout"] = 1
+        (trial,) = self.run_with("fix")
+        self.assertEqual((trial["status"], self.agent_runs()), ("timeout", 1))
+        self.assertNotEqual(trial.get("termination_reason"), "grader_error")
+
+    def test_sandbox_error_becomes_container_start_error(self) -> None:
+        failing = mock.Mock(isolated=True)
+        failing.create.side_effect = SandboxError("x")
+        failing.image_digest.return_value = None
+        failing.describe.return_value = "failing"
+        self.cfg["matrix"] = [{"harness": "claude", "model": "fix"}, {"harness": "pi", "model": "p/fix"}]
+        with mock.patch.object(hb, "make_sandbox", return_value=failing):
+            fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
+        trials = trials_of(self.base)
+        self.assertEqual([(t["status"], t["termination_reason"]) for t in trials], [("error", "container_start")] * 2)
+        self.assertEqual(self.agent_runs(), 0)
+
+
+class GradeTrialInfraTests(unittest.TestCase):
+    def test_a_judge_error_is_reported_through_the_infra_list_and_the_grader_fails(self) -> None:
+        class Grader:
+            name, version = "g", "1"
+
+            def grade(self, ctx: Any) -> Any:
+                assert ctx.judge is not None
+                ctx.judge.score(mock.Mock(), "a")
+
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("x")
+        plan = mock.Mock(graders=[Grader()], mode="all", weights=None, threshold=None)
+        infra: list[TerminationReason] = []
+        with mock.patch.object(hb, "compose", return_value=(False, None)), fixtures.quiet():
+            passed, results = hb.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
+        self.assertEqual(
+            (passed, [r.passed for r in results], infra), (False, [False], [TerminationReason.GRADER_ERROR])
+        )

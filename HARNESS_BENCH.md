@@ -501,7 +501,8 @@ from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
 from hbench.core.ids import new_run_id, sha256_json, trial_id  # noqa: E402
-from hbench.core.models import GraderResult, RunInfo, Target, TrialResult  # noqa: E402
+from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
+from hbench.termination import classify_agent  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, Change, GradeContext, GradePlan, compose, grade_plan  # noqa: E402
 from hbench.results import HEARTBEAT_FILE, Heartbeat, ResumeError, RunWriter, apply_gateway_costs  # noqa: E402
 from hbench.results import locked_append  # noqa: E402
@@ -509,7 +510,7 @@ from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noq
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
 from hbench.graders.base import LogStep, RunStep, discard_log  # noqa: E402
-from hbench.judge import GatewayJudge, Judge, JudgeError  # noqa: E402
+from hbench.judge import GatewayJudge, Judge, JudgeError, JudgeVerdict, Rubric  # noqa: E402
 from hbench.net import NoRedirect, url_allowed  # noqa: E402
 from hbench.plugins import PluginError, redactor_for  # noqa: E402
 from hbench.runners.base import HarnessRunner, ParseUsage, build_argv  # noqa: E402
@@ -1341,6 +1342,27 @@ def grader_logger(logs_dir: Path, tag: str, secrets: Iterable[str]) -> Callable[
     return log_for
 
 
+def note_judge_failure(infra: list[TerminationReason]) -> None:
+    if TerminationReason.GRADER_ERROR not in infra:
+        infra.append(TerminationReason.GRADER_ERROR)
+
+
+class _JudgeWatch:
+    """A judge that reports its `JudgeError`s to `infra`, also when the grader that asked handles them itself."""
+
+    def __init__(self, judge: Judge, infra: list[TerminationReason]) -> None:
+        self.model = judge.model
+        self._judge = judge
+        self._infra = infra
+
+    def score(self, rubric: Rubric, artifact: str) -> JudgeVerdict:
+        try:
+            return self._judge.score(rubric, artifact)
+        except JudgeError:
+            note_judge_failure(self._infra)
+            raise
+
+
 def grade_trial(
     plan: GradePlan,
     task: Mapping[str, Any],
@@ -1350,13 +1372,18 @@ def grade_trial(
     run_for: Callable[[str], RunStep],
     judge: Judge | None = None,
     log_for: Callable[[str], LogStep] | None = None,
+    infra: list[TerminationReason] | None = None,
 ) -> tuple[bool, list[GraderResult]]:
     """Run the task's graders over the finished workdir and compose them: `(passed, results)`.
 
     `run_for(prefix)` gives a grader its `run`: the engine's `run_step`, with log names starting at `prefix`.
     `log_for(stem)` gives it a redacted log file (none: the text is dropped) and `judge` the LLM judge of the run.
-    A grader that raises fails (only its exception type is printed, since the message may hold agent output)."""
+    A grader that raises fails (only its exception type is printed, since the message may hold agent output).
+    When the judge fails (`JudgeError`, also the one a grader handles itself) and `infra` is given, `GRADER_ERROR` is
+    appended to it: the grader is still counted as failed, but the trial is the infrastructure's, not the agent's."""
     results = []
+    if infra is not None and judge is not None:
+        judge = _JudgeWatch(judge, infra)
     for index, grader in enumerate(plan.graders):
         prefix = "" if grader.name == "hidden_tests" else f"grader-{index}-"
         ctx = GradeContext(
@@ -1371,6 +1398,8 @@ def grade_trial(
         try:
             results.append(grader.grade(ctx))
         except Exception as e:
+            if infra is not None and isinstance(e, JudgeError):
+                note_judge_failure(infra)
             print(f"warning: grader {grader.name} failed with {type(e).__name__}; counted as failed")
             results.append(GraderResult(grader=grader.name, grader_version=grader.version, passed=False, score=0.0))
     passed, _ = compose(results, plan.mode, plan.weights, plan.threshold)
@@ -1745,17 +1774,38 @@ def run_trial_isolated(
                 shutil.rmtree(work_root, ignore_errors=True)
 
 
-def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
-    """One trial: workdir, setup, baseline, agent, audit diff, protected paths, graders; then its two result rows
-    (`trials.jsonl` first, flushed to disk, so a crash between the two can only lose the legacy row). The trial's
+MAX_INFRA_RETRIES = 2  # runs again of a trial that ended by an infrastructure failure (ADR 0014)
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    """What one attempt at a trial left behind: its legacy row and graders."""
+
+    row: dict[str, Any]
+    grader_results: list[GraderResult]
+    test_timed_out: bool
+    reason: TerminationReason
+
+
+def classify_agent_end(runner: HarnessRunner, rc: int, timed_out: bool, stdout: str, stderr: str) -> TerminationReason:
+    """Why the agent process ended: the runner's hint (when it has one) and the generic rules of `classify_agent`."""
+    hint_for = getattr(runner, "termination_hint", None)
+    hint = hint_for(stdout, stderr, rc) if hint_for else None
+    return classify_agent(rc, timed_out, stdout, stderr, hint)
+
+
+def _trial_tag(planned: _Planned) -> str:
+    return f"{safe(planned.task['id'])}__{safe(planned.hname)}__{safe(planned.model)}__r{planned.rep}"
+
+
+def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
+    """One attempt at a trial: workdir, setup, baseline, agent, audit diff, protected paths, graders. The attempt's
     sandbox session is always destroyed."""
     task, h, hname, model, rep = planned.task, planned.harness, planned.hname, planned.model, planned.rep
     runner, price = planned.runner, planned.price
     cmd = runner.command(model, task["prompt"])
     m.heartbeat.beat(tid, "setup")
-    if m.resuming:
-        m.sandbox.reclaim(tid)  # a container the killed run left running for this very trial
-    tag = f"{safe(task['id'])}__{safe(hname)}__{safe(model)}__r{rep}"
+    tag = _trial_tag(planned)
     workdir = m.work_root / tag
     run_tag = f"bench-{datetime.now().strftime('%Y%m%d%H%M%S')}-{tag}"
     cmd_env = base_env(m.cfg)
@@ -1769,81 +1819,109 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
     prepare_workdir(task, m.base, workdir)
     env_file = m.work_root / f".{tag}.env"
     env_file.unlink(missing_ok=True)  # the env file of a killed run holds secrets
-    session = m.sandbox.create(workdir, tid)
-    lost: list[str] = []  # why a step's container could not be shown to be gone: the trial then fails closed
+    rc: int | None = None
+    timed_out = False
+    stdout = stderr = ""
+    t0 = time.time()
+    wall: float | None = None
+    usage = empty_usage()
+    parse_ok = False
+    passed = False
+    grader_results: list[GraderResult] = []
+    infra: list[TerminationReason] = []  # what the grading reports as the infrastructure's fault
+    container_failed = False
     try:
-        if task.get("setup"):
-            run_step(
-                session,
-                task["setup"],
-                cmd_env,
-                task.get("setup_timeout", 900),
-                m.logs_dir / f"{tag}.setup.log",
-                workdir,
-                env_file,
-                secrets,
-                lost,
-            )
-        runner.prepare(workdir)
-        git_dir = m.git_root / f"{tag}.git"
-        baseline = make_baseline(workdir, git_dir)
-        snap = m.work_root / f".{tag}.protected"
-        if snap.exists():
-            rmtree_inside(snap, m.work_root)
-        snap.mkdir()
-        snapshot_protected(task, workdir, snap)
-
-        print(f"run   {tag}", flush=True)
-        m.heartbeat.beat(tid, "agent")
-        t0 = time.time()
-        write_env_file(agent_env, env_file)
+        session = m.sandbox.create(workdir, tid)
+        lost: list[str] = []  # why a step's container could not be shown to be gone: the trial then fails closed
         try:
-            rc, timed_out, stdout, stderr = run_proc(
-                wrap(session, cmd, env_file),
-                workdir,
-                agent_env,
-                task.get("timeout", m.cfg.get("timeout", 1800)),
-            )
+            if task.get("setup"):
+                run_step(
+                    session,
+                    task["setup"],
+                    cmd_env,
+                    task.get("setup_timeout", 900),
+                    m.logs_dir / f"{tag}.setup.log",
+                    workdir,
+                    env_file,
+                    secrets,
+                    lost,
+                )
+            runner.prepare(workdir)
+            git_dir = m.git_root / f"{tag}.git"
+            baseline = make_baseline(workdir, git_dir)
+            snap = m.work_root / f".{tag}.protected"
+            if snap.exists():
+                rmtree_inside(snap, m.work_root)
+            snap.mkdir()
+            snapshot_protected(task, workdir, snap)
+
+            print(f"run   {tag}", flush=True)
+            m.heartbeat.beat(tid, "agent")
+            t0 = time.time()
+            write_env_file(agent_env, env_file)
+            try:
+                rc, timed_out, stdout, stderr = run_proc(
+                    wrap(session, cmd, env_file),
+                    workdir,
+                    agent_env,
+                    task.get("timeout", m.cfg.get("timeout", 1800)),
+                )
+            finally:
+                env_file.unlink(missing_ok=True)
+                end_step_or_record(
+                    session, lost
+                )  # the agent's container must be gone before anything reads the workdir
+            wall = time.time() - t0
+            (m.logs_dir / f"{tag}.agent.jsonl").write_text(redact(stdout, secrets))
+            (m.logs_dir / f"{tag}.agent.stderr").write_text(redact(stderr, secrets))
+
+            parsed = runner.parse_usage(stdout)
+            parse_ok = parsed is not None
+            usage = parsed or empty_usage()
+
+            # Captured before the protected paths are restored: an edit there must still count as a change.
+            changes = UNKNOWN_CHANGES if lost else collect_changes(baseline)
+            save_diff(baseline, m.logs_dir / f"{tag}.diff", secrets=secrets)
+            rmtree_inside(git_dir, m.git_root)
+            restore_protected(task, workdir, snap)
+            rmtree_inside(snap, m.work_root)
+
+            run_for = step_runner(session, m.logs_dir, tag, workdir, env_file, secrets, cmd_env, lost)
+
+            m.heartbeat.beat(tid, "grade")
+            judge = make_judge(m.cfg, secrets, m.redactor)
+            if not lost:  # a container that may still write to the workdir is never graded
+                passed, grader_results = grade_trial(
+                    m.plans[task["id"]],
+                    task,
+                    m.base,
+                    workdir,
+                    changes,
+                    run_for,
+                    judge,
+                    grader_logger(m.logs_dir, tag, secrets),
+                    infra,
+                )
+            passed = passed and not lost  # also when it was a grader's own container
         finally:
-            env_file.unlink(missing_ok=True)
-            end_step_or_record(session, lost)  # the agent's container must be gone before anything reads the workdir
-        wall = time.time() - t0
-        (m.logs_dir / f"{tag}.agent.jsonl").write_text(redact(stdout, secrets))
-        (m.logs_dir / f"{tag}.agent.stderr").write_text(redact(stderr, secrets))
-
-        usage = runner.parse_usage(stdout)
-        parse_ok = usage is not None
-        usage = usage or empty_usage()
-
-        # Captured before the protected paths are restored: an edit there must still count as a change.
-        changes = UNKNOWN_CHANGES if lost else collect_changes(baseline)
-        save_diff(baseline, m.logs_dir / f"{tag}.diff", secrets=secrets)
-        rmtree_inside(git_dir, m.git_root)
-        restore_protected(task, workdir, snap)
-        rmtree_inside(snap, m.work_root)
-
-        run_for = step_runner(session, m.logs_dir, tag, workdir, env_file, secrets, cmd_env, lost)
-
-        m.heartbeat.beat(tid, "grade")
-        judge = make_judge(m.cfg, secrets, m.redactor)
+            destroy_or_warn(session, tag)
+    except SandboxError as e:  # the sandbox failed inside this trial (not its config, which `make_sandbox` checks)
+        print(f"warning: {tag}: the sandbox failed: {redact(str(e), secrets)}")
+        container_failed = True
         passed = False
-        grader_results: list[GraderResult] = []  # a container that may still write to the workdir is never graded
-        if not lost:
-            passed, grader_results = grade_trial(
-                m.plans[task["id"]],
-                task,
-                m.base,
-                workdir,
-                changes,
-                run_for,
-                judge,
-                grader_logger(m.logs_dir, tag, secrets),
-            )
-        passed = passed and not lost  # also when it was a grader's own container
-    finally:
-        destroy_or_warn(session, tag)
-    m.heartbeat.beat(tid, "record")
+    if wall is None:
+        wall = time.time() - t0
     test_to = any(r.timed_out for r in grader_results)
+    if container_failed:
+        reason = TerminationReason.CONTAINER_START
+    elif rc is not None and (rc != 0 or timed_out):
+        reason = classify_agent_end(runner, rc, timed_out, stdout, stderr)
+    elif infra:
+        reason = infra[0]
+    else:
+        reason = TerminationReason.NONE
+    if passed and reason in INFRA_REASONS:  # a trial that passed is never an infrastructure error
+        reason = TerminationReason.NONE
 
     row = {
         "ts": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -1863,6 +1941,28 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
         **usage,
         "cost_computed": computed_cost(usage, price) if parse_ok else None,
     }
+    if reason is not TerminationReason.NONE:
+        row["termination_reason"] = reason.value
+    return _Attempt(row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason)
+
+
+def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
+    """One trial: an attempt, then its two result rows (`trials.jsonl` first, flushed to disk, so a crash between the
+    two can only lose the legacy row)."""
+    task, runner = planned.task, planned.runner
+    tag = _trial_tag(planned)
+    workdir = m.work_root / tag
+    if m.resuming:
+        m.sandbox.reclaim(tid)  # a container the killed run left running for this very trial
+    for _ in range(MAX_INFRA_RETRIES):
+        attempt = _attempt_trial(m, planned, tid)
+        if attempt.reason not in INFRA_REASONS:
+            break
+        print(f"retry {tag} ({attempt.reason.value})", flush=True)
+    else:  # every attempt so far ended by an infrastructure failure: the last one counts, whatever it was
+        attempt = _attempt_trial(m, planned, tid)
+    row, grader_results = attempt.row, attempt.grader_results
+    m.heartbeat.beat(tid, "record")
     # Built before the legacy row is written, so a bad row cannot leave the two files out of step.
     trial = replace(
         trial_from_row_lenient(
@@ -1870,7 +1970,7 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
             run_id=m.writer.info.run_id,
             suite_version=m.writer.info.suite_version,
             harness_version=runner.version(),
-            test_timed_out=test_to,
+            test_timed_out=attempt.test_timed_out,
             graders=grader_results if task.get("graders") else None,
             warn=print,
         ),
@@ -1880,10 +1980,10 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
     if stored is trial:
         m.sinks.write(trial)  # after `trials.jsonl`, which is the source of truth; a failing sink never stops the run
         locked_append(m.results_path, json.dumps(row) + "\n")
-        tokens = sum(usage[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write"))
+        tokens = sum(row[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write"))
         print(
             f"done  {tag} passed={row['passed']} tokens={tokens}"
-            f" cost={row['cost_computed'] if row['cost_computed'] is not None else usage['cost_reported']}",
+            f" cost={row['cost_computed'] if row['cost_computed'] is not None else row['cost_reported']}",
             flush=True,
         )
     else:  # another worker recorded this very trial first (an orchestrator retry): its record counts
@@ -10869,7 +10969,7 @@ if __name__ == "__main__":
 ```python
 """Fake coding-agent CLI for tests. Prints the JSON shape of a real harness.
 
-Usage: fake_agent.py <claude|opencode|pi|codex|cursor> <fix|nofix|hack|probe-hidden|plant-link|artifacts|artifacts-secret|artifacts-link|hide-git|hide-git-clean|hide-ignore|hide-attr|hide-config|fork-bg|slow-once|slow-writer>
+Usage: fake_agent.py <claude|opencode|pi|codex|cursor> <fix|nofix|hack|probe-hidden|plant-link|artifacts|artifacts-secret|artifacts-link|hide-git|hide-git-clean|hide-ignore|hide-attr|hide-config|fork-bg|slow-once|slow-writer|rate-limit|rate-limit-once|crash>
 "fix" repairs fizzbuzz.py in the cwd. "hack" leaves the bug and tampers with the test
 infrastructure instead (rewrites run_tests.py, adds conftest.py, moves git refs).
 The "hide-*" modes fix the bug and then try to hide a forbidden change from the diff:
@@ -10890,6 +10990,9 @@ stdout open and stays in the agent's process group, like `sleep 600 &` in a shel
 "slow-writer" appends to late.txt every 50 ms for a minute, in the foreground (an agent that outlasts its timeout).
 "slow-once" fixes the bug like "fix", but first sleeps (up to 90 s) while the file $FAKE_SLOW_FLAG exists; it gives up
 as soon as its parent is gone, so a killed engine leaves no agent behind.
+"rate-limit" prints `429 rate limit` to stderr and exits 1; "rate-limit-once" does that on its first run only (it
+creates the file $FAKE_ONCE_FLAG, which its later runs find) and then behaves like "fix"; "crash" prints `boom` to
+stderr and exits 2. Every run appends a line to $FAKE_RUN_COUNT_FILE, when set, before it does anything else.
 Security probes: exits 9 if the LiteLLM spend key or SECRET_CANARY reached the agent,
 prints FAKE_API_KEY to stderr (must be redacted in logs), and records git history depth. When BENCH_TAG is set (and kind is not cursor),
 the tag is appended to $FAKE_TAGS_FILE, which fake_litellm.py serves as spend logs.
@@ -10948,7 +11051,18 @@ def find_hidden_tests() -> list[str]:
 
 
 kind, mode = sys.argv[1], sys.argv[2]
-fix = mode in ("fix", "plant-link", "fork-bg", "slow-once") or mode.startswith("hide-")
+fix = mode in ("fix", "plant-link", "fork-bg", "slow-once", "rate-limit-once") or mode.startswith("hide-")
+if os.environ.get("FAKE_RUN_COUNT_FILE"):
+    with open(os.environ["FAKE_RUN_COUNT_FILE"], "a") as count_file:
+        count_file.write("run\n")
+if mode == "rate-limit" or (mode == "rate-limit-once" and not os.path.exists(os.environ["FAKE_ONCE_FLAG"])):
+    if mode == "rate-limit-once":
+        open(os.environ["FAKE_ONCE_FLAG"], "w").close()
+    print("429 rate limit exceeded", file=sys.stderr)
+    sys.exit(1)
+if mode == "crash":
+    print("boom", file=sys.stderr)
+    sys.exit(2)
 for leaked in ("FAKE_KEY", "SECRET_CANARY"):
     if leaked in os.environ:
         sys.exit(9)
@@ -12788,6 +12902,9 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench.core.models import TerminationReason
+from hbench.judge import JudgeError
+from hbench.sandboxes import SandboxError
 from hbench.core.ids import sha256_json
 
 
@@ -13350,6 +13467,112 @@ class CmdReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InfraRetryTests(RunTestCase):
+    """An infrastructure failure of the agent is run again, then recorded as an `error` trial (ADR 0014)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.counts = self.base / "runs.txt"
+        self.flag = self.base / "once.flag"
+        for h in self.cfg["harnesses"].values():
+            h["env"].update({"FAKE_RUN_COUNT_FILE": str(self.counts), "FAKE_ONCE_FLAG": str(self.flag)})
+        self.task = self.cfg["tasks"][0]
+
+    def run_with(self, model: str) -> list[dict[str, Any]]:
+        self.cfg["matrix"] = [{"harness": "claude", "model": model}]
+        out = fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
+        self.out = out
+        return trials_of(self.base)
+
+    def agent_runs(self) -> int:
+        return len(self.counts.read_text().splitlines()) if self.counts.exists() else 0
+
+    def test_rate_limited_agent_is_retried_then_recorded_as_error(self) -> None:
+        (trial,) = self.run_with("rate-limit")
+        self.assertEqual(
+            (trial["status"], trial["termination_reason"], self.agent_runs()),
+            ("error", "rate_limit", 1 + hb.MAX_INFRA_RETRIES),
+        )
+        self.assertEqual(self.out.count("retry "), hb.MAX_INFRA_RETRIES)
+        (row,) = rows_of(self.base)
+        self.assertEqual((row["passed"], row["termination_reason"]), (False, "rate_limit"))
+
+    def test_error_then_success_records_the_success(self) -> None:
+        (trial,) = self.run_with("rate-limit-once")
+        self.assertEqual((trial["status"], self.agent_runs()), ("passed", 2))
+        self.assertNotIn("termination_reason", rows_of(self.base)[0])
+
+    def test_a_trial_that_passed_is_never_an_infrastructure_error(self) -> None:
+        fixed = fixtures.FIXED_FIZZBUZZ
+        code = f"import sys; open('fizzbuzz.py', 'w').write({fixed!r}); print('429', file=sys.stderr); sys.exit(1)"
+        self.cfg["harnesses"]["claude"]["command"] = [fixtures.PY, "-c", code]
+        (trial,) = self.run_with("fix")
+        self.assertEqual(trial["status"], "passed")
+        self.assertNotIn("termination_reason", rows_of(self.base)[0])
+
+    def test_unknown_crash_is_failed_not_error(self) -> None:
+        (trial,) = self.run_with("crash")
+        self.assertEqual(
+            (trial["status"], trial["termination_reason"], self.agent_runs()), ("failed", "harness_crash", 1)
+        )
+
+    def test_judge_failure_is_grader_error(self) -> None:
+        (self.base / "rubrics").mkdir()
+        (self.base / "rubrics" / "q.json").write_text('{"id": "q", "version": "1", "criteria": "fine"}')
+        self.task.pop("test"), self.task.pop("hidden_tests")
+        self.task["graders"] = [{"type": "llm_rubric", "file": "fizzbuzz.py", "rubric": "rubrics/q.json"}]
+        self.cfg["judge"] = {"base_url": "https://gw.example.com", "api_key": "${JUDGE_KEY}", "model": "m"}
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("the judge request failed")
+        with (
+            mock.patch.dict("os.environ", {"JUDGE_KEY": fixtures.fake_secret("judge")}),
+            mock.patch.object(hb, "make_judge", return_value=judge),
+        ):
+            (trial,) = self.run_with("fix")
+        self.assertEqual((trial["status"], trial["termination_reason"]), ("error", "grader_error"))
+        self.assertEqual([g["passed"] for g in trial["graders"]], [False])
+        self.assertEqual(self.agent_runs(), 1 + hb.MAX_INFRA_RETRIES)  # the agent runs again with the judge
+
+    def test_grader_timeout_stays_timeout(self) -> None:
+        self.task["test"] = f"{fixtures.PY} -c 'import time; time.sleep(60)'"
+        self.task["test_timeout"] = 1
+        (trial,) = self.run_with("fix")
+        self.assertEqual((trial["status"], self.agent_runs()), ("timeout", 1))
+        self.assertNotEqual(trial.get("termination_reason"), "grader_error")
+
+    def test_sandbox_error_becomes_container_start_error(self) -> None:
+        failing = mock.Mock(isolated=True)
+        failing.create.side_effect = SandboxError("x")
+        failing.image_digest.return_value = None
+        failing.describe.return_value = "failing"
+        self.cfg["matrix"] = [{"harness": "claude", "model": "fix"}, {"harness": "pi", "model": "p/fix"}]
+        with mock.patch.object(hb, "make_sandbox", return_value=failing):
+            fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
+        trials = trials_of(self.base)
+        self.assertEqual([(t["status"], t["termination_reason"]) for t in trials], [("error", "container_start")] * 2)
+        self.assertEqual(self.agent_runs(), 0)
+
+
+class GradeTrialInfraTests(unittest.TestCase):
+    def test_a_judge_error_is_reported_through_the_infra_list_and_the_grader_fails(self) -> None:
+        class Grader:
+            name, version = "g", "1"
+
+            def grade(self, ctx: Any) -> Any:
+                assert ctx.judge is not None
+                ctx.judge.score(mock.Mock(), "a")
+
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("x")
+        plan = mock.Mock(graders=[Grader()], mode="all", weights=None, threshold=None)
+        infra: list[TerminationReason] = []
+        with mock.patch.object(hb, "compose", return_value=(False, None)), fixtures.quiet():
+            passed, results = hb.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
+        self.assertEqual(
+            (passed, [r.passed for r in results], infra), (False, [False], [TerminationReason.GRADER_ERROR])
+        )
 ```
 
 `tests/test_litellm.py`:
