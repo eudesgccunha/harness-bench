@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from hbench.core.models import TerminationReason
 from hbench.runners._usage import Usage
 
 ParseUsage = Callable[[str], Usage | None]
@@ -15,7 +16,12 @@ ParseUsage = Callable[[str], Usage | None]
 
 @runtime_checkable
 class HarnessRunner(Protocol):
-    """A harness as an adapter: argv builder and usage parser."""
+    """A harness as an adapter: argv builder and usage parser.
+
+    A runner may also define `termination_hint(self, stdout, stderr, rc) -> TerminationReason | None`
+    to name why the agent ended when it knows better than the text markers. It is optional (the
+    engine reads it with `getattr`), so it is not a protocol member and runners without it work.
+    """
 
     name: str
 
@@ -62,3 +68,7 @@ class TemplateRunner:
 
     def version(self) -> str:
         return self._version
+
+    def termination_hint(self, stdout: str, stderr: str, rc: int) -> TerminationReason | None:
+        """Template harnesses have no output-specific knowledge: defer to the text markers."""
+        return None
