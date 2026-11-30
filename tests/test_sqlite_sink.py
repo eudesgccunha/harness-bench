@@ -5,6 +5,7 @@ import re
 import sqlite3
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import fixtures
@@ -179,34 +180,46 @@ class TerminationReasonTests(SqliteTestCase):
         self.assertEqual(self.db().execute("SELECT grader FROM grader_results").fetchall(), [("hidden_tests",)])
 
 
+class Racing:
+    """A connection whose column check misses the column that is already there, as when another process just added
+    it. With `alter_error`, the ALTER fails with that error instead."""
+
+    def __init__(self, db: sqlite3.Connection, alter_error: str | None = None) -> None:
+        self.db = db
+        self.alter_error = alter_error
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.db.__enter__()
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self.db.__exit__(*exc)
+
+    def execute(self, sql: str, *params: Any) -> sqlite3.Cursor:
+        if sql.startswith("PRAGMA table_info"):
+            sql = "SELECT 1, 2 WHERE 0"
+        elif sql.startswith("ALTER") and self.alter_error:
+            raise sqlite3.OperationalError(self.alter_error)
+        return self.db.execute(sql, *params)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.db, name)
+
+
 class MigrationRaceTests(SqliteTestCase):
     def test_a_column_added_by_another_process_is_not_an_error(self) -> None:
         real_connect = sqlite3.connect
-
-        class Racing:
-            """The column check misses the column that is already there, as when another process just added it."""
-
-            def __init__(self, db: sqlite3.Connection) -> None:
-                self.db = db
-
-            def __enter__(self) -> sqlite3.Connection:
-                return self.db.__enter__()
-
-            def __exit__(self, *exc: object) -> object:
-                return self.db.__exit__(*exc)
-
-            def execute(self, sql: str, *params: object) -> sqlite3.Cursor:
-                if sql.startswith("PRAGMA table_info"):
-                    sql = "SELECT 1, 2 WHERE 0"
-                return self.db.execute(sql, *params)
-
-            def __getattr__(self, name: str) -> object:
-                return getattr(self.db, name)
-
         with mock.patch.object(sqlite3, "connect", lambda *a, **k: Racing(real_connect(*a, **k))):
             self.sink.open(make_info())
         self.sink.close(make_info())
         self.assertEqual(self.count("runs"), 1)
+
+    def test_any_other_migration_error_is_raised(self) -> None:
+        real_connect = sqlite3.connect
+        with (
+            mock.patch.object(sqlite3, "connect", lambda *a, **k: Racing(real_connect(*a, **k), "database is locked")),
+            self.assertRaisesRegex(sqlite3.OperationalError, "locked"),
+        ):
+            self.sink.open(make_info())
 
     def test_opening_twice_keeps_the_column_once(self) -> None:
         for _ in range(2):

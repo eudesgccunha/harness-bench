@@ -77,7 +77,7 @@ NOISE_STATUSES = frozenset({TrialStatus.PASSED, TrialStatus.FAILED})
 
 
 def noise_counts(t: TrialResult) -> bool:
-    """Only a trial that passed or failed says something about noise: an `error` or a `timeout` is left out (ADR 0015)."""
+    """Only a passed or failed trial says something about noise: `error` and `timeout` are left out (ADR 0015)."""
     return t.status in NOISE_STATUSES
 
 

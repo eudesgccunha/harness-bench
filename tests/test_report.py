@@ -536,9 +536,7 @@ class ErrorTrialTests(unittest.TestCase):
 class FailureReasonTests(unittest.TestCase):
     @staticmethod
     def one(harness: str, task: str, status: TrialStatus, reason: TerminationReason | None) -> Any:
-        return trial(
-            target=target(harness=harness, model="m"), task_id=task, status=status, termination_reason=reason
-        )
+        return trial(target=target(harness=harness, model="m"), task_id=task, status=status, termination_reason=reason)
 
     def render(self, trials: list[Any]) -> str:
         return render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
@@ -567,7 +565,12 @@ class FailureReasonTests(unittest.TestCase):
         )
 
     def test_no_section_without_a_reason(self) -> None:
-        md = self.render([self.one("a", "t1", TrialStatus.PASSED, None), self.one("a", "t2", TrialStatus.FAILED, TerminationReason.NONE)])
+        md = self.render(
+            [
+                self.one("a", "t1", TrialStatus.PASSED, None),
+                self.one("a", "t2", TrialStatus.FAILED, TerminationReason.NONE),
+            ]
+        )
         self.assertNotIn("Failure reasons", md)
 
 
@@ -592,9 +595,7 @@ class NoiseColumnTests(unittest.TestCase):
         out = []
         for i in range(20):
             for rep, status in ((1, TrialStatus.PASSED), (2, TrialStatus.TIMEOUT)):
-                out.append(
-                    trial(target=target(harness="h", model="m"), task_id=f"t{i}", rep=rep, status=status)
-                )
+                out.append(trial(target=target(harness="h", model="m"), task_id=f"t{i}", rep=rep, status=status))
         (entry,) = aggregate(out, "auto")
         self.assertIsNone(entry["rerun_disagreement"])
 

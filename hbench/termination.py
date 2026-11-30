@@ -14,9 +14,7 @@ STDOUT_TAIL_CHARS = 4096  # an agent's stdout is long and quotes code and ids: o
 RATE_LIMIT_CODES = re.compile(r"\b429\b")
 PROVIDER_CODES = re.compile(r"\b50[234]\b")
 RATE_LIMIT_PHRASES = re.compile(r"too many requests|rate[ _-]limit|quota")
-PROVIDER_PHRASES = re.compile(
-    r"bad gateway|gateway time-?out|service unavailable|overloaded|connection reset"
-)
+PROVIDER_PHRASES = re.compile(r"bad gateway|gateway time-?out|service unavailable|overloaded|connection reset")
 CONTEXT_PHRASES = re.compile(r"context length|context window|maximum context")
 
 

@@ -170,7 +170,9 @@ def recommend(
             for c in candidates
             if c is not pick
             and c.eligible
-            and _within_noise(pick_out, _noise_outcomes(trials, (c.harness, c.model)), pick.entry, c.entry, noise_margin)
+            and _within_noise(
+                pick_out, _noise_outcomes(trials, (c.harness, c.model)), pick.entry, c.entry, noise_margin
+            )
         )
     return Recommendation(
         info=info,
@@ -487,7 +489,9 @@ def _outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tupl
 
 def _noise_outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tuple[str, int], bool]:
     """The outcomes the noise figures use: passed and failed trials only, a timeout is left out (ADR 0015)."""
-    return {(t.task_id, t.rep): t.passed for t in trials if noise_counts(t) and (t.target.harness, t.target.model) == pair}
+    return {
+        (t.task_id, t.rep): t.passed for t in trials if noise_counts(t) and (t.target.harness, t.target.model) == pair
+    }
 
 
 def _lost_tasks(out_a: Mapping[tuple[str, int], bool], out_b: Mapping[tuple[str, int], bool]) -> list[str]:

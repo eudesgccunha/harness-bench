@@ -1495,9 +1495,7 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
     }
     if reason is not TerminationReason.NONE:
         row["termination_reason"] = reason.value
-    return _Attempt(
-        row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason, lost=bool(lost)
-    )
+    return _Attempt(row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason, lost=bool(lost))
 
 
 def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
