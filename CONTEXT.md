@@ -26,7 +26,7 @@ current name in the existing config and results format until Phase 1 migrates it
 | Redactor | `judge.redactor`, entry-point group `harness_bench.redactors` | A callable `(text) -> text` that runs on an artifact before it is sent to the judge, after the engine's secret redaction. The content-specific part is the user's. |
 | Score | `GraderResult.score`, the `SCORE:` line | Partial credit from 0 to 1. Pass or fail stays the exit code. |
 | Tool calls | `tool_calls` (usage), `Tool calls/run`, `Tool calls/solved` | Tool invocations the agent made, where the output exposes them; unknown is `None`, never `0`. |
-| Trial status | `passed` (bool) | Plan adds `error` and `timeout`. Today an agent crash or timeout counts as a failure. |
+| Trial status | `passed` (bool) | Plan adds `error` and `timeout`. Today an agent crash or timeout counts as a failure. [ADR 0014](docs/adr/0014-termination-reason-and-error-status.md) makes `error` real: infrastructure failures only, retried, kept out of the ranking. |
 | Usage | token fields in the row (`input`, `output`, `reasoning`, `cache_read`, `cache_write`, `turns`, `tool_calls`) | Tokens and tool calls parsed from the harness output. |
 | Cost source | `cost_litellm`, `cost_computed`, `cost_reported` | Origin of a cost. Plan names: `gateway`, `price_table`, `harness`. Order of preference is the same. Unknown cost is `None`, never `0`. |
 | Gateway | LiteLLM | Proxy that bills the model calls and keeps spend logs. |
@@ -49,3 +49,9 @@ current name in the existing config and results format until Phase 1 migrates it
 | Regression (compare) | `compare`, `Comparison.regressions` | A target in both runs that passed in A and failed in B more often than the reverse over the `(task, rep)` pairs present in both, with exact McNemar `p < alpha`. Not to be confused with the `regression` suite kind. |
 | Gate | `python3 -m hbench gate` | CI check: exit 1 when a target's pass rate on the `regression` suite is below a minimum. It fails closed: an unfinished run, a target not in the run, no suite trial or an invalid target file all fail. |
 | Importer | `hbench/importers/`, `suite import`, entry-point group `harness_bench.importers` | Turns a local clone of a task pack (Exercism) into a new `capability` suite with provenance and license per task. It uses no network and never trusts the checkout. |
+| Error (trial status) | `TrialStatus.ERROR` | A trial that failed for infrastructure reasons (rate limit, provider error, container start, grader or judge failure). Retried up to 2 times, then recorded. It leaves pass rate, cost per solved task, pass@k, pass^k and `compare`; its cost goes to `wasted_cost`. Unknown cause is `failed`, never `error`. |
+| Termination reason | `termination_reason` (optional, contract 1.6.0) | Closed enum saying why a trial ended: `none`, `rate_limit`, `provider_error`, `container_start`, `grader_error`, `agent_timeout`, `malformed_output`, `context_overflow`, `budget_exhausted`, `harness_crash`. Replaces the failure breakdown of roadmap M6. |
+| Wasted cost | `wasted_cost` (report) | Sum of the cost of `error` trials. Shown apart; never in the ranking. |
+| Rerun disagreement | `rerun_disagreement`, `Noise` column | Share of rep pairs of the same task, within one target, where one passes and the other fails. Unknown (`-`) below 2 reps per task or 20 tasks with a valid pair. |
+| Cross disagreement | `cross_disagreement` (compare, recommend) | Same share, between two targets, over the `(task, rep)` pairs present in both. |
+| Noise margin | `--noise-margin` (default 3 pp) | When cross disagreement is less than this many points above the larger rerun disagreement, the difference is reported as within rerun noise and `recommend` names no clear winner. |

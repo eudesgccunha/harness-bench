@@ -58,6 +58,8 @@ Flag tasks that every pair solves or that no pair solves, and add `--drop-satura
 
 ## M6. Failure breakdown (L)
 
+Superseded by [ADR 0014](adr/0014-termination-reason-and-error-status.md): one `termination_reason` enum replaces the classes below.
+
 Classify each failed run as `wrong_answer` (test failed), `timeout`, `harness_error` (CLI exited with an error), `tool_misuse` (for example, it changed a protected file) or `no_change` (empty diff). Show the breakdown per pair in the report.
 
 ## M7. Provenance and reproducibility (O)
@@ -114,3 +116,11 @@ Done in Phase 6 without a proxy: the `docker` sandbox runs with `--network none`
 ## M16. Skills axis
 
 Measure whether a skill or an `AGENTS.md` block changes solve rate and cost, with a no-skill control and a paired comparison. Needs M1, M3 and M11 first. Full design: [skills-axis.md](skills-axis.md).
+
+## Backlog from MultiVerse (arXiv 2611.37957)
+
+Phase A is decided in [ADR 0014](adr/0014-termination-reason-and-error-status.md) and [ADR 0015](adr/0015-rerun-noise-baseline.md). Phase B has no ADR yet; each item needs one before code.
+
+- Adapter contract test in `doctor`: unique tool-call ids, parallel calls kept, compaction keeps reasoning. The paper found eight integration bugs that scored as model failures.
+- One cap of model calls per trial, equal across harnesses, counting the harness's own compaction calls.
+- Backlog, no date: majority vote of 3 judge runs in `llm_rubric`; `suite audit` that compares a deterministic grader with the judge; hash of the effective prompt per trial; report by instruction category, apart from pass rate; multi-turn tasks with a reticent user simulator.
