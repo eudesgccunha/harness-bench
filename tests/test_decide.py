@@ -608,5 +608,45 @@ class ErrorTrialTests(unittest.TestCase):
         self.assertFalse(compare(a, b).has_regression)
 
     def test_null_harness_detection_ignores_error_trials(self) -> None:
-        errored = make("real", "m", "s/a", False, status=TrialStatus.ERROR)
-        self.assertEqual(decide.null_harnesses([null_trial(), null_trial("suite/b"), errored]), frozenset({"null"}))
+        trials = [
+            null_trial(),
+            null_trial("suite/b"),
+            make("null", "none", "s/c", False, status=TrialStatus.ERROR),
+            make("real", "m", "s/a", False, status=TrialStatus.ERROR, cost=0.0),
+        ]
+        self.assertEqual(decide.null_harnesses(trials), frozenset({"null"}))
+
+    def test_a_harness_with_only_zero_usage_error_trials_is_not_null(self) -> None:
+        errored = [make("real", "m", "s/a", False, status=TrialStatus.ERROR, cost=0.0)]
+        self.assertEqual(decide.null_harnesses(errored), frozenset())
+
+
+class CompareUnscoredWarningTests(unittest.TestCase):
+    def test_an_all_error_target_is_warned_about_in_data_and_markdown(self) -> None:
+        a = sweep("x", [True] * 2)
+        b = [make("x", "m", f"s/t{i}", False, status=TrialStatus.ERROR) for i in range(2)]
+        cmp = compare(a, b)
+        expected = f"x/m has no scored trials in run {'b' * 32} (2 error trial(s))"
+        self.assertEqual(cmp.warnings, (expected,))
+        self.assertFalse(cmp.has_regression)
+        md = decide.render_comparison(cmp)
+        self.assertIn(f"- **Warning:** {expected}", md.split("## Comparability")[1].split("## Ranking")[0])
+
+    def test_warnings_list_run_a_before_run_b_sorted_by_target(self) -> None:
+        err = TrialStatus.ERROR
+        a = [make("z", "m", "s/t0", False, status=err), make("y", "m", "s/t0", False, status=err)] + sweep("x", [True])
+        b = [make("w", "m", "s/t0", False, status=err)] + sweep("x", [True])
+        self.assertEqual(
+            compare(a, b).warnings,
+            (
+                f"y/m has no scored trials in run {'a' * 32} (1 error trial(s))",
+                f"z/m has no scored trials in run {'a' * 32} (1 error trial(s))",
+                f"w/m has no scored trials in run {'b' * 32} (1 error trial(s))",
+            ),
+        )
+
+    def test_a_target_scored_in_both_runs_adds_no_such_warning(self) -> None:
+        err = [make("x", "m", "s/t0", False, status=TrialStatus.ERROR, rep=1)]
+        a = sweep("x", [True] * 2)
+        self.assertEqual(compare(a, a).warnings, ())
+        self.assertEqual(compare(a[1:] + err, a).warnings, ())

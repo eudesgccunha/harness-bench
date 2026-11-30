@@ -13,7 +13,7 @@ from typing import Any
 
 from hbench.core.models import CONSTRAINT_KEYS, ContractError, Evidence, RunInfo, TargetDecision, TrialResult
 from hbench.graders._files import read_artifact
-from hbench.report import aggregate, fmt_money
+from hbench.report import aggregate, fmt_money, unscored_pairs
 from hbench.results import atomic_write
 from hbench.stats import mcnemar_exact, wilson_interval
 
@@ -414,6 +414,9 @@ def _comparability(a: Run, b: Run) -> tuple[str, ...]:
     tasks_a, tasks_b = {t.task_id for t in trials_a}, {t.task_id for t in trials_b}
     if tasks_a != tasks_b:
         warnings.append(f"task set differs: {len(tasks_a - tasks_b)} only in A, {len(tasks_b - tasks_a)} only in B")
+    for info, trials in ((info_a, trials_a), (info_b, trials_b)):
+        for h, m, n in unscored_pairs(trials):
+            warnings.append(f"{h}/{m} has no scored trials in run {info.run_id} ({n} error trial(s))")
     return tuple(warnings)
 
 
