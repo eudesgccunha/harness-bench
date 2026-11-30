@@ -13,7 +13,7 @@ from typing import Any
 
 from hbench.core.models import CONSTRAINT_KEYS, ContractError, Evidence, RunInfo, TargetDecision, TrialResult
 from hbench.graders._files import read_artifact
-from hbench.report import aggregate, fmt_money, unscored_pairs
+from hbench.report import aggregate, fmt_money, noise_counts, unscored_pairs
 from hbench.results import atomic_write
 from hbench.stats import DEFAULT_NOISE_MARGIN_PP, cross_disagreement, mcnemar_exact, wilson_interval, within_noise
 
@@ -164,13 +164,13 @@ def recommend(
         )
     noisy: tuple[str, ...] = ()
     if pick is not None:
-        pick_out = _outcomes(trials, (pick.harness, pick.model))
+        pick_out = _noise_outcomes(trials, (pick.harness, pick.model))
         noisy = tuple(
             c.name
             for c in candidates
             if c is not pick
             and c.eligible
-            and _within_noise(pick_out, _outcomes(trials, (c.harness, c.model)), pick.entry, c.entry, noise_margin)
+            and _within_noise(pick_out, _noise_outcomes(trials, (c.harness, c.model)), pick.entry, c.entry, noise_margin)
         )
     return Recommendation(
         info=info,
@@ -485,6 +485,11 @@ def _outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tupl
     return {(t.task_id, t.rep): t.passed for t in trials if t.scored and (t.target.harness, t.target.model) == pair}
 
 
+def _noise_outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tuple[str, int], bool]:
+    """The outcomes the noise figures use: passed and failed trials only, a timeout is left out (ADR 0015)."""
+    return {(t.task_id, t.rep): t.passed for t in trials if noise_counts(t) and (t.target.harness, t.target.model) == pair}
+
+
 def _lost_tasks(out_a: Mapping[tuple[str, int], bool], out_b: Mapping[tuple[str, int], bool]) -> list[str]:
     """Tasks present in both runs that were solved at least once in A and never in B."""
     shared = {task for task, _ in out_a} & {task for task, _ in out_b}
@@ -531,7 +536,7 @@ def compare(
         if pair not in in_b:
             continue
         rank_b, entry_b = in_b[pair]
-        cross = cross_disagreement(_outcomes(trials_a, pair), _outcomes(trials_b, pair))
+        cross = cross_disagreement(_noise_outcomes(trials_a, pair), _noise_outcomes(trials_b, pair))
         noise = _noise(entry_a, entry_b)
         rows.append(
             {

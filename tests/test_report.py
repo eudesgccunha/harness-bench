@@ -550,6 +550,16 @@ class NoiseColumnTests(unittest.TestCase):
                 )
         return out
 
+    def test_timeouts_do_not_count_in_the_rerun_noise(self) -> None:
+        out = []
+        for i in range(20):
+            for rep, status in ((1, TrialStatus.PASSED), (2, TrialStatus.TIMEOUT)):
+                out.append(
+                    trial(target=target(harness="h", model="m"), task_id=f"t{i}", rep=rep, status=status)
+                )
+        (entry,) = aggregate(out, "auto")
+        self.assertIsNone(entry["rerun_disagreement"])
+
     def test_report_has_noise_column(self) -> None:
         trials = self.trials(2, 4)
         (entry,) = aggregate(trials, "auto")

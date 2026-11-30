@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from hbench.calibration import MIN_KAPPA, MIN_LABELS, Calibration, calibration_status
-from hbench.core.models import CostSource, TrialResult
+from hbench.core.models import CostSource, TrialResult, TrialStatus
 from hbench.stats import (
     MAX_RUNS,
     Interval,
@@ -73,10 +73,20 @@ def _cost_interval(
     return bootstrap_ratio_ci(known, [t.passed for t in trials], f"{harness}|{model}")
 
 
+NOISE_STATUSES = frozenset({TrialStatus.PASSED, TrialStatus.FAILED})
+
+
+def noise_counts(t: TrialResult) -> bool:
+    """Only a trial that passed or failed says something about noise: an `error` or a `timeout` is left out (ADR 0015)."""
+    return t.status in NOISE_STATUSES
+
+
 def _rerun_disagreement(trials: Sequence[TrialResult]) -> float | None:
-    """The rerun noise of one pair: the disagreement between reps of the same task over its scored trials."""
+    """The rerun noise of one pair: the disagreement between reps of the same task over its passed/failed trials."""
     by_task: dict[str, list[TrialResult]] = {}
     for t in trials:
+        if not noise_counts(t):
+            continue
         by_task.setdefault(t.task_id, []).append(t)
     return rerun_disagreement(
         {task: [t.passed for t in sorted(ts, key=lambda t: t.rep)] for task, ts in by_task.items()}

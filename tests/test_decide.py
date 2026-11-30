@@ -688,6 +688,21 @@ class NoiseTests(unittest.TestCase):
         self.assertTrue(cmp.has_regression)  # McNemar still decides; the note sits beside it
         self.assertEqual(cmp.to_dict()["targets"][0]["within_noise"], True)
 
+    def test_timeouts_do_not_count_in_the_cross_noise(self) -> None:
+        def run(second: TrialStatus) -> list[Any]:
+            return [
+                make("x", "m", f"s/t{i}", rep == 1, rep=rep, status=TrialStatus.PASSED if rep == 1 else second)
+                for i in range(20)
+                for rep in (1, 2)
+            ]
+
+        cmp = compare(run(TrialStatus.TIMEOUT), run(TrialStatus.TIMEOUT))
+        (row,) = cmp.targets
+        self.assertIsNone(row["rerun_disagreement"])
+        allout = [make("x", "m", f"s/t{i}", False, status=TrialStatus.TIMEOUT) for i in range(20)]
+        self.assertIsNone(compare(allout, allout).targets[0]["cross_disagreement"])  # timeouts are not 20 tasks
+        self.assertIsNotNone(compare(run(TrialStatus.FAILED), run(TrialStatus.FAILED)).targets[0]["cross_disagreement"])
+
     def test_compare_margin_decides_the_note(self) -> None:
         a, b = noise_runs()
         cmp = compare(a, b, noise_margin=0)
