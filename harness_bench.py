@@ -1336,6 +1336,7 @@ class _Attempt:
     grader_results: list[GraderResult]
     test_timed_out: bool
     reason: TerminationReason
+    lost: bool = False  # a container could not be shown to be gone: it may still run, so the attempt is not repeated
 
 
 def classify_agent_end(runner: HarnessRunner, rc: int, timed_out: bool, stdout: str, stderr: str) -> TerminationReason:
@@ -1381,9 +1382,9 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
     grader_results: list[GraderResult] = []
     infra: list[TerminationReason] = []  # what the grading reports as the infrastructure's fault
     container_failed = False
+    lost: list[str] = []  # why a step's container could not be shown to be gone: the trial then fails closed
     try:
         session = m.sandbox.create(workdir, tid)
-        lost: list[str] = []  # why a step's container could not be shown to be gone: the trial then fails closed
         try:
             if task.get("setup"):
                 run_step(
@@ -1494,7 +1495,9 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
     }
     if reason is not TerminationReason.NONE:
         row["termination_reason"] = reason.value
-    return _Attempt(row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason)
+    return _Attempt(
+        row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason, lost=bool(lost)
+    )
 
 
 def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
@@ -1507,7 +1510,7 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
         m.sandbox.reclaim(tid)  # a container the killed run left running for this very trial
     for _ in range(MAX_INFRA_RETRIES):
         attempt = _attempt_trial(m, planned, tid)
-        if attempt.reason not in INFRA_REASONS:
+        if attempt.reason not in INFRA_REASONS or attempt.lost:  # a ghost container may still run: never repeat
             break
         print(f"retry {tag} ({attempt.reason.value})", flush=True)
     else:  # every attempt so far ended by an infrastructure failure: the last one counts, whatever it was

@@ -607,6 +607,17 @@ class InfraRetryTests(RunTestCase):
         (row,) = rows_of(self.base)
         self.assertEqual((row["passed"], row["termination_reason"]), (False, "rate_limit"))
 
+    def test_an_attempt_that_lost_its_container_is_not_retried(self) -> None:
+        def container_not_gone(session: Any, lost: list[str] | None) -> None:
+            if lost is not None:
+                lost.append("the container could not be shown to be gone")
+
+        with mock.patch.object(hb, "end_step_or_record", container_not_gone):
+            (trial,) = self.run_with("rate-limit")
+        self.assertEqual(self.agent_runs(), 1)
+        self.assertNotIn("retry ", self.out)
+        self.assertNotEqual(trial["status"], "passed")
+
     def test_error_then_success_records_the_success(self) -> None:
         (trial,) = self.run_with("rate-limit-once")
         self.assertEqual((trial["status"], self.agent_runs()), ("passed", 2))
