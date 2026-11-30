@@ -15,7 +15,7 @@ import fake_collector
 import fixtures
 from hbench import net
 from hbench.core.ids import trial_id
-from hbench.core.models import TrialStatus
+from hbench.core.models import TerminationReason, TrialStatus
 from hbench.sinks import SinkError, sinks_for
 from hbench.sinks.feed import SinkFeed
 from hbench.sinks.otlp import TRACES_FILE, OtlpSink, run_span_id
@@ -281,6 +281,91 @@ class ReplayTests(OtlpTestCase):
     def test_close_before_open_is_an_error(self) -> None:
         with self.assertRaises(SinkError):
             self.sink().close(make_info())
+
+
+class SpanReasonTests(OtlpTestCase):
+    def test_otlp_span_has_reason_only_when_set(self) -> None:
+        sink = self.sink()
+        sink.open(make_info())
+        sink.write(make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT))
+        sink.write(make_trial(rep=2))
+        first, second = (attributes_of(span_of(r)) for r in file_requests(self.trace_file))
+        self.assertEqual(first["eval.termination_reason"], {"stringValue": "rate_limit"})
+        self.assertNotIn("eval.termination_reason", second)
+
+
+class RerunTests(OtlpTestCase):
+    def spans_of_trial(self, trial_id: str) -> list[dict[str, Any]]:
+        spans = [span_of(r) for r in file_requests(self.trace_file)]
+        return [s for s in spans if s["spanId"] == trial_id]
+
+    def status_of(self, span: dict[str, Any]) -> str:
+        return str(attributes_of(span)["eval.status"]["stringValue"])
+
+    def test_a_rerun_of_an_error_trial_ends_with_the_passed_span_last_and_is_posted(self) -> None:
+        collector, url = self.start_collector()
+        errored = make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        sink = self.sink(endpoint=url)
+        sink.open(make_info(finished=False))
+        sink.write(errored)
+        resumed = self.sink(endpoint=url)  # a resume opens the sink again
+        resumed.open(make_info(finished=False))
+        resumed.write(passed)
+        spans = self.spans_of_trial(errored.trial_id)
+        self.assertEqual([self.status_of(s) for s in spans], ["error", "passed"])
+        self.assertNotIn("eval.termination_reason", attributes_of(spans[-1]))
+        self.assertEqual(len(collector.requests), 2)
+
+    def test_the_same_sink_instance_sees_the_error_it_wrote_itself(self) -> None:
+        errored = make_trial(status=TrialStatus.ERROR)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        sink = self.sink()
+        sink.open(make_info(finished=False))
+        sink.write(errored)
+        sink.write(passed)
+        sink.write(passed)  # a passed span is final
+        self.assertEqual([self.status_of(s) for s in self.spans_of_trial(errored.trial_id)], ["error", "passed"])
+
+    def test_a_passed_span_is_never_replaced_by_a_later_error_attempt(self) -> None:
+        passed = make_trial()
+        errored = dataclasses.replace(make_trial(status=TrialStatus.ERROR), trial_id=passed.trial_id)
+        sink = self.sink()
+        sink.open(make_info(finished=False))
+        sink.write(passed)
+        sink.write(errored)
+        again = self.sink()
+        again.open(make_info(finished=False))
+        again.write(errored)
+        self.assertEqual([self.status_of(s) for s in self.spans_of_trial(passed.trial_id)], ["passed"])
+
+    def test_the_run_span_stays_deduplicated(self) -> None:
+        for _ in range(2):
+            sink = self.sink()
+            sink.open(make_info())
+            sink.close(make_info())
+        self.assertEqual(len(file_requests(self.trace_file)), 1)
+
+
+class ExportRepairTests(OtlpTestCase):
+    def test_export_repairs_a_stale_error_span(self) -> None:
+        errored = make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.PROVIDER_ERROR)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        first = self.sink()
+        first.open(make_info())
+        first.write(errored)
+        first.close(make_info())
+        replay = self.sink()  # `export` sends the last record of each trial through the same path
+        replay.open(make_info())
+        replay.write(passed)
+        replay.close(make_info())
+        spans = [span_of(r) for r in file_requests(self.trace_file) if span_of(r)["name"] == "eval.trial"]
+        statuses = [attributes_of(s)["eval.status"]["stringValue"] for s in spans]
+        self.assertEqual(statuses, ["error", "passed"])
+        replay_again = self.sink()
+        replay_again.open(make_info())
+        replay_again.write(passed)
+        self.assertEqual(len(file_requests(self.trace_file)), 3)  # error, passed, run
 
 
 class CollectorTests(OtlpTestCase):

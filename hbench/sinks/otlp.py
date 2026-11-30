@@ -1,8 +1,9 @@
 """The `otlp` sink: OpenTelemetry traces in the OTLP/JSON encoding, with no OpenTelemetry package (ADR 0011).
 
 Each trial is one span, child of the span of the run; the trace id is the run id. Spans go to
-`<run_dir>/traces.otlp.jsonl` (one `ExportTraceServiceRequest` per line, each span id once) and, when `endpoint` is
-set, to `POST <endpoint>/v1/traces`. A span holds ids, status, times, the model, token counts and the cost, and
+`<run_dir>/traces.otlp.jsonl` (one `ExportTraceServiceRequest` per line; a span id is added again only when the
+stored span is an `error` trial that was rerun, and a reader takes the last line per span id) and, when `endpoint`
+is set, to `POST <endpoint>/v1/traces`. A span holds ids, status, times, the model, token counts and the cost, and
 nothing else: no prompt, response, transcript, artifact or log content, and there is no option to add it. An unknown
 number is absent from the span, never 0.
 """
@@ -76,6 +77,8 @@ def trial_attributes(trial: TrialResult, sandbox: str) -> dict[str, str | bool |
             attributes["gen_ai.usage.cache_read.input_tokens"] = usage.cache_read_tokens
     if usage.cost_usd is not None:
         attributes["eval.cost_usd"] = usage.cost_usd
+    if trial.termination_reason is not None:
+        attributes["eval.termination_reason"] = trial.termination_reason.value
     return attributes
 
 
@@ -125,15 +128,33 @@ def run_request(info: RunInfo, end: datetime) -> dict[str, Any]:
     return _request(info, span)
 
 
-def _span_ids(request: object) -> set[str]:
-    """The span ids of one request line; anything that does not have the OTLP shape holds none."""
-    found: set[str] = set()
+def _spans(request: object) -> list[tuple[str, bool]]:
+    """The spans of one request line as (span id, is an `error` trial); anything that does not have the OTLP shape holds
+    none."""
+    found: list[tuple[str, bool]] = []
     if not isinstance(request, dict):
         return found
     for resource in _items(request.get("resourceSpans")):
         for scope in _items(resource.get("scopeSpans")):
-            found |= {s["spanId"] for s in _items(scope.get("spans")) if isinstance(s.get("spanId"), str)}
+            for span in _items(scope.get("spans")):
+                if isinstance(span.get("spanId"), str):
+                    found.append((span["spanId"], _is_error_trial(span)))
     return found
+
+
+def _is_error_trial(span: Mapping[str, Any]) -> bool:
+    """True for a trial span whose `eval.status` attribute is `error` (a run span has no such attribute)."""
+    for attribute in _items(span.get("attributes")):
+        if attribute.get("key") == "eval.status":
+            value = attribute.get("value")
+            return isinstance(value, dict) and value.get("stringValue") == TrialStatus.ERROR.value
+    return False
+
+
+def _only_span(request: Mapping[str, Any]) -> dict[str, Any]:
+    """The span of a request this module built (one resource, one scope, one span)."""
+    span: dict[str, Any] = request["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    return span
 
 
 def _items(value: object) -> list[dict[str, Any]]:
@@ -177,21 +198,32 @@ class OtlpSink:
         return self._opened
 
     def _append(self, span_id: str, request: Mapping[str, Any]) -> None:
-        """Add the request to the file unless its span is already there (one `write` call: one line). Workers share the
-        file (ADR 0012), so what is there is read again under the lock: a span another worker wrote is not repeated, and
-        a line cut short by a crash is dropped."""
+        """Add the request to the file unless its span is already there and the one stored last is not an `error` trial
+        (a rerun on resume or `export` adds a newer span; readers take the last line per span id; one `write` call:
+        one line). Workers share the file (ADR 0012), so what is there is read again under the lock: a span another
+        worker wrote is not repeated, and a line cut short by a crash is dropped."""
         with locked_log(self._state()[1], self._cursor) as (f, complete):
             for line in complete.splitlines():  # only the lines added since the last append
                 try:
-                    self._cursor.ids |= _span_ids(json.loads(line))
+                    spans = _spans(json.loads(line))
                 except ValueError:  # a line that is no JSON holds no span
                     continue
-            if span_id in self._cursor.ids:
+                for found_id, is_error in spans:  # the last line of an id decides
+                    self._cursor.ids.add(found_id)
+                    if is_error:
+                        self._cursor.errors.add(found_id)
+                    else:
+                        self._cursor.errors.discard(found_id)
+            if span_id in self._cursor.ids and span_id not in self._cursor.errors:
                 return
             f.write(f"{json.dumps(request)}\n")
             f.flush()
             os.fsync(f.fileno())
             self._cursor.ids.add(span_id)
+            if _is_error_trial(_only_span(request)):
+                self._cursor.errors.add(span_id)
+            else:
+                self._cursor.errors.discard(span_id)
 
     def _send(self, request: Mapping[str, Any]) -> None:
         """POST the request when there is an endpoint. A failure raises a `SinkError` that holds no header."""

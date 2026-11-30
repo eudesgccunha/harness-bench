@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS trials (
     cost_source TEXT NOT NULL,
     cost_gateway REAL,
     cost_price_table REAL,
-    cost_harness REAL
+    cost_harness REAL,
+    termination_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS grader_results (

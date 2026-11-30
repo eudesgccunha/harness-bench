@@ -5763,11 +5763,13 @@ _UPSERT_TRIAL = """
 INSERT INTO trials (trial_id, run_id, task_id, suite_version, harness, harness_version, model, target_id, rep, status,
                     passed, latency_s, started_at, agent_exit_code, sandboxed, image_digest, run_tag, usage_parsed,
                     input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, turns,
-                    tool_calls, cost_usd, cost_source, cost_gateway, cost_price_table, cost_harness)
+                    tool_calls, cost_usd, cost_source, cost_gateway, cost_price_table, cost_harness,
+                    termination_reason)
 VALUES (:trial_id, :run_id, :task_id, :suite_version, :harness, :harness_version, :model, :target_id, :rep, :status,
         :passed, :latency_s, :started_at, :agent_exit_code, :sandboxed, :image_digest, :run_tag, :usage_parsed,
         :input_tokens, :output_tokens, :reasoning_tokens, :cache_read_tokens, :cache_write_tokens, :turns,
-        :tool_calls, :cost_usd, :cost_source, :cost_gateway, :cost_price_table, :cost_harness)
+        :tool_calls, :cost_usd, :cost_source, :cost_gateway, :cost_price_table, :cost_harness,
+        :termination_reason)
 ON CONFLICT (trial_id) DO UPDATE SET
     run_id = excluded.run_id,
     task_id = excluded.task_id,
@@ -5797,7 +5799,8 @@ ON CONFLICT (trial_id) DO UPDATE SET
     cost_source = excluded.cost_source,
     cost_gateway = excluded.cost_gateway,
     cost_price_table = excluded.cost_price_table,
-    cost_harness = excluded.cost_harness
+    cost_harness = excluded.cost_harness,
+    termination_reason = excluded.termination_reason
 """
 
 _INSERT_GRADER = """
@@ -5855,6 +5858,7 @@ def trial_row(trial: TrialResult) -> dict[str, Any]:
         "cost_gateway": costs.gateway,
         "cost_price_table": costs.price_table,
         "cost_harness": costs.harness,
+        "termination_reason": trial.termination_reason.value if trial.termination_reason else None,
     }
 
 
@@ -5900,6 +5904,10 @@ class SqliteSink:
         db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S)
         self._db = db
         db.executescript(schema)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(trials)")}
+        if "termination_reason" not in columns:  # a database made before the column existed keeps its rows
+            with db:
+                db.execute("ALTER TABLE trials ADD COLUMN termination_reason TEXT")
         with db:
             db.execute(_UPSERT_RUN, run_row(info))
 
@@ -5926,8 +5934,9 @@ class SqliteSink:
 """The `otlp` sink: OpenTelemetry traces in the OTLP/JSON encoding, with no OpenTelemetry package (ADR 0011).
 
 Each trial is one span, child of the span of the run; the trace id is the run id. Spans go to
-`<run_dir>/traces.otlp.jsonl` (one `ExportTraceServiceRequest` per line, each span id once) and, when `endpoint` is
-set, to `POST <endpoint>/v1/traces`. A span holds ids, status, times, the model, token counts and the cost, and
+`<run_dir>/traces.otlp.jsonl` (one `ExportTraceServiceRequest` per line; a span id is added again only when the
+stored span is an `error` trial that was rerun, and a reader takes the last line per span id) and, when `endpoint`
+is set, to `POST <endpoint>/v1/traces`. A span holds ids, status, times, the model, token counts and the cost, and
 nothing else: no prompt, response, transcript, artifact or log content, and there is no option to add it. An unknown
 number is absent from the span, never 0.
 """
@@ -6001,6 +6010,8 @@ def trial_attributes(trial: TrialResult, sandbox: str) -> dict[str, str | bool |
             attributes["gen_ai.usage.cache_read.input_tokens"] = usage.cache_read_tokens
     if usage.cost_usd is not None:
         attributes["eval.cost_usd"] = usage.cost_usd
+    if trial.termination_reason is not None:
+        attributes["eval.termination_reason"] = trial.termination_reason.value
     return attributes
 
 
@@ -6050,15 +6061,33 @@ def run_request(info: RunInfo, end: datetime) -> dict[str, Any]:
     return _request(info, span)
 
 
-def _span_ids(request: object) -> set[str]:
-    """The span ids of one request line; anything that does not have the OTLP shape holds none."""
-    found: set[str] = set()
+def _spans(request: object) -> list[tuple[str, bool]]:
+    """The spans of one request line as (span id, is an `error` trial); anything that does not have the OTLP shape holds
+    none."""
+    found: list[tuple[str, bool]] = []
     if not isinstance(request, dict):
         return found
     for resource in _items(request.get("resourceSpans")):
         for scope in _items(resource.get("scopeSpans")):
-            found |= {s["spanId"] for s in _items(scope.get("spans")) if isinstance(s.get("spanId"), str)}
+            for span in _items(scope.get("spans")):
+                if isinstance(span.get("spanId"), str):
+                    found.append((span["spanId"], _is_error_trial(span)))
     return found
+
+
+def _is_error_trial(span: Mapping[str, Any]) -> bool:
+    """True for a trial span whose `eval.status` attribute is `error` (a run span has no such attribute)."""
+    for attribute in _items(span.get("attributes")):
+        if attribute.get("key") == "eval.status":
+            value = attribute.get("value")
+            return isinstance(value, dict) and value.get("stringValue") == TrialStatus.ERROR.value
+    return False
+
+
+def _only_span(request: Mapping[str, Any]) -> dict[str, Any]:
+    """The span of a request this module built (one resource, one scope, one span)."""
+    span: dict[str, Any] = request["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    return span
 
 
 def _items(value: object) -> list[dict[str, Any]]:
@@ -6102,21 +6131,32 @@ class OtlpSink:
         return self._opened
 
     def _append(self, span_id: str, request: Mapping[str, Any]) -> None:
-        """Add the request to the file unless its span is already there (one `write` call: one line). Workers share the
-        file (ADR 0012), so what is there is read again under the lock: a span another worker wrote is not repeated, and
-        a line cut short by a crash is dropped."""
+        """Add the request to the file unless its span is already there and the one stored last is not an `error` trial
+        (a rerun on resume or `export` adds a newer span; readers take the last line per span id; one `write` call:
+        one line). Workers share the file (ADR 0012), so what is there is read again under the lock: a span another
+        worker wrote is not repeated, and a line cut short by a crash is dropped."""
         with locked_log(self._state()[1], self._cursor) as (f, complete):
             for line in complete.splitlines():  # only the lines added since the last append
                 try:
-                    self._cursor.ids |= _span_ids(json.loads(line))
+                    spans = _spans(json.loads(line))
                 except ValueError:  # a line that is no JSON holds no span
                     continue
-            if span_id in self._cursor.ids:
+                for found_id, is_error in spans:  # the last line of an id decides
+                    self._cursor.ids.add(found_id)
+                    if is_error:
+                        self._cursor.errors.add(found_id)
+                    else:
+                        self._cursor.errors.discard(found_id)
+            if span_id in self._cursor.ids and span_id not in self._cursor.errors:
                 return
             f.write(f"{json.dumps(request)}\n")
             f.flush()
             os.fsync(f.fileno())
             self._cursor.ids.add(span_id)
+            if _is_error_trial(_only_span(request)):
+                self._cursor.errors.add(span_id)
+            else:
+                self._cursor.errors.discard(span_id)
 
     def _send(self, request: Mapping[str, Any]) -> None:
         """POST the request when there is an endpoint. A failure raises a `SinkError` that holds no header."""
@@ -9488,7 +9528,8 @@ CREATE TABLE IF NOT EXISTS trials (
     cost_source TEXT NOT NULL,
     cost_gateway REAL,
     cost_price_table REAL,
-    cost_harness REAL
+    cost_harness REAL,
+    termination_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS grader_results (
@@ -22706,7 +22747,7 @@ from pathlib import Path
 from unittest import mock
 
 import fixtures
-from hbench.core.models import GraderResult, TrialStatus
+from hbench.core.models import GraderResult, TerminationReason, TrialStatus
 from hbench.sinks.base import SinkError
 from hbench.sinks.sqlite import SCHEMA_PATH, SqliteSink
 from sink_helpers import make_info, make_trial, with_usage
@@ -22819,6 +22860,64 @@ class SqliteSinkTests(SqliteTestCase):
         self.assertEqual(docs.read_text(), SCHEMA_PATH.read_text())
 
 
+class TerminationReasonTests(SqliteTestCase):
+    def reasons(self) -> dict[str, str | None]:
+        return dict(self.db().execute("SELECT task_id, termination_reason FROM trials"))
+
+    def test_sqlite_stores_termination_reason(self) -> None:
+        errored = make_trial(task_id="a", status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        self.sink.open(make_info())
+        self.sink.write(errored)
+        self.sink.write(make_trial(task_id="b"))
+        self.sink.close(make_info())
+        self.assertEqual(self.reasons(), {"a": "rate_limit", "b": None})
+
+    def test_sqlite_adds_column_to_existing_database(self) -> None:
+        old_schema = SCHEMA_PATH.read_text().replace(",\n    termination_reason TEXT", "")
+        self.assertNotIn("termination_reason", old_schema)
+        self.path.parent.mkdir(parents=True)
+        con = sqlite3.connect(self.path)
+        con.executescript(old_schema)
+        con.execute("INSERT INTO runs VALUES ('old', 't', NULL, '0', 'c', 's', 'local-tmp', 1, '1.5.0')")
+        con.execute(
+            "INSERT INTO trials (trial_id, run_id, task_id, suite_version, harness, harness_version, model, target_id,"
+            " rep, status, passed, latency_s, started_at, sandboxed, usage_parsed, cost_source)"
+            " VALUES ('t0', 'old', 'x', 's', 'h', '1', 'm', 'h/m', 1, 'passed', 1, 1.0, 't', 1, 0, 'unknown')"
+        )
+        con.commit()
+        con.close()
+        self.sink.open(make_info())
+        self.sink.write(make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.AGENT_TIMEOUT))
+        self.sink.close(make_info())
+        self.assertEqual(self.count("trials"), 2)
+        old = self.db().execute("SELECT termination_reason FROM trials WHERE trial_id = 't0'").fetchone()
+        self.assertEqual(old, (None,))
+        self.assertEqual(list(self.reasons().values()), [None, "agent_timeout"])
+        self.sink = SqliteSink(self.path)  # opening a database that already has the column changes nothing
+        self.sink.open(make_info())
+        self.sink.close(make_info())
+
+    def test_a_rerun_that_turns_an_error_into_a_pass_leaves_the_latest_record(self) -> None:
+        errored = make_trial(
+            status=TrialStatus.ERROR,
+            termination_reason=TerminationReason.RATE_LIMIT,
+            graders=(
+                GraderResult(grader="a", grader_version="1", passed=False),
+                GraderResult(grader="b", grader_version="1", passed=False),
+            ),
+        )
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        self.sink.open(make_info())
+        self.sink.write(errored)
+        self.sink.write(passed)
+        self.sink.close(make_info())
+        self.assertEqual(
+            self.db().execute("SELECT status, passed, termination_reason FROM trials").fetchall(),
+            [("passed", 1, None)],
+        )
+        self.assertEqual(self.db().execute("SELECT grader FROM grader_results").fetchall(), [("hidden_tests",)])
+
+
 class ScorecardTests(SqliteTestCase):
     """Two targets, two tasks, two reps each. `good` always passes at $0.5 a trial; `flaky` passes `a` once and never
     `b`, and the cost of one of its trials is unknown."""
@@ -22887,7 +22986,7 @@ import fake_collector
 import fixtures
 from hbench import net
 from hbench.core.ids import trial_id
-from hbench.core.models import TrialStatus
+from hbench.core.models import TerminationReason, TrialStatus
 from hbench.sinks import SinkError, sinks_for
 from hbench.sinks.feed import SinkFeed
 from hbench.sinks.otlp import TRACES_FILE, OtlpSink, run_span_id
@@ -23153,6 +23252,91 @@ class ReplayTests(OtlpTestCase):
     def test_close_before_open_is_an_error(self) -> None:
         with self.assertRaises(SinkError):
             self.sink().close(make_info())
+
+
+class SpanReasonTests(OtlpTestCase):
+    def test_otlp_span_has_reason_only_when_set(self) -> None:
+        sink = self.sink()
+        sink.open(make_info())
+        sink.write(make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT))
+        sink.write(make_trial(rep=2))
+        first, second = (attributes_of(span_of(r)) for r in file_requests(self.trace_file))
+        self.assertEqual(first["eval.termination_reason"], {"stringValue": "rate_limit"})
+        self.assertNotIn("eval.termination_reason", second)
+
+
+class RerunTests(OtlpTestCase):
+    def spans_of_trial(self, trial_id: str) -> list[dict[str, Any]]:
+        spans = [span_of(r) for r in file_requests(self.trace_file)]
+        return [s for s in spans if s["spanId"] == trial_id]
+
+    def status_of(self, span: dict[str, Any]) -> str:
+        return str(attributes_of(span)["eval.status"]["stringValue"])
+
+    def test_a_rerun_of_an_error_trial_ends_with_the_passed_span_last_and_is_posted(self) -> None:
+        collector, url = self.start_collector()
+        errored = make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        sink = self.sink(endpoint=url)
+        sink.open(make_info(finished=False))
+        sink.write(errored)
+        resumed = self.sink(endpoint=url)  # a resume opens the sink again
+        resumed.open(make_info(finished=False))
+        resumed.write(passed)
+        spans = self.spans_of_trial(errored.trial_id)
+        self.assertEqual([self.status_of(s) for s in spans], ["error", "passed"])
+        self.assertNotIn("eval.termination_reason", attributes_of(spans[-1]))
+        self.assertEqual(len(collector.requests), 2)
+
+    def test_the_same_sink_instance_sees_the_error_it_wrote_itself(self) -> None:
+        errored = make_trial(status=TrialStatus.ERROR)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        sink = self.sink()
+        sink.open(make_info(finished=False))
+        sink.write(errored)
+        sink.write(passed)
+        sink.write(passed)  # a passed span is final
+        self.assertEqual([self.status_of(s) for s in self.spans_of_trial(errored.trial_id)], ["error", "passed"])
+
+    def test_a_passed_span_is_never_replaced_by_a_later_error_attempt(self) -> None:
+        passed = make_trial()
+        errored = dataclasses.replace(make_trial(status=TrialStatus.ERROR), trial_id=passed.trial_id)
+        sink = self.sink()
+        sink.open(make_info(finished=False))
+        sink.write(passed)
+        sink.write(errored)
+        again = self.sink()
+        again.open(make_info(finished=False))
+        again.write(errored)
+        self.assertEqual([self.status_of(s) for s in self.spans_of_trial(passed.trial_id)], ["passed"])
+
+    def test_the_run_span_stays_deduplicated(self) -> None:
+        for _ in range(2):
+            sink = self.sink()
+            sink.open(make_info())
+            sink.close(make_info())
+        self.assertEqual(len(file_requests(self.trace_file)), 1)
+
+
+class ExportRepairTests(OtlpTestCase):
+    def test_export_repairs_a_stale_error_span(self) -> None:
+        errored = make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.PROVIDER_ERROR)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        first = self.sink()
+        first.open(make_info())
+        first.write(errored)
+        first.close(make_info())
+        replay = self.sink()  # `export` sends the last record of each trial through the same path
+        replay.open(make_info())
+        replay.write(passed)
+        replay.close(make_info())
+        spans = [span_of(r) for r in file_requests(self.trace_file) if span_of(r)["name"] == "eval.trial"]
+        statuses = [attributes_of(s)["eval.status"]["stringValue"] for s in spans]
+        self.assertEqual(statuses, ["error", "passed"])
+        replay_again = self.sink()
+        replay_again.open(make_info())
+        replay_again.write(passed)
+        self.assertEqual(len(file_requests(self.trace_file)), 3)  # error, passed, run
 
 
 class CollectorTests(OtlpTestCase):
