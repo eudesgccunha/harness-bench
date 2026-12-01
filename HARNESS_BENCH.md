@@ -23753,7 +23753,7 @@ def outcome(base: Path) -> dict[str, Any]:
 class WithoutSinksTests(SinkRunTestCase):
     def test_a_run_without_sinks_writes_no_sink_file(self) -> None:
         fixtures.call_quiet(hb.cmd_run, args(only=["claude"]), self.cfg, self.base)
-        self.assertEqual([p.name for p in self.run_dir().iterdir()], ["run.json", "trials.jsonl"])
+        self.assertEqual(sorted(p.name for p in self.run_dir().iterdir()), ["run.json", "trials.jsonl"])
 
     def test_the_agent_gets_the_run_and_trial_ids_and_still_not_the_spend_key(self) -> None:
         self.cfg["litellm"] = {"base_url": "http://127.0.0.1:1", "api_key": "${HB_SPEND_KEY}"}
