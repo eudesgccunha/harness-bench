@@ -151,6 +151,27 @@ class StatisticsTests(unittest.TestCase):
         )
         self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
 
+    def test_partial_cost_is_kept_with_its_coverage_but_not_ranked(self) -> None:
+        trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.3])
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual((entry["cost_known"], entry["runs"]), (2, 3))
+        self.assertAlmostEqual(entry["cost_partial"], 0.4)
+        self.assertEqual((entry["cost_total"], entry["cost_per_solved"], entry["cost_per_run"]), (None, None, None))
+        self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
+
+    def test_no_known_cost_has_no_partial_value(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, True], [None, None]), "auto")
+        self.assertEqual((entry["cost_known"], entry["cost_partial"]), (0, None))
+
+    def test_full_cost_coverage_matches_the_total(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, False], [0.1, 0.2]), "auto")
+        self.assertEqual(entry["cost_known"], 2)
+        self.assertAlmostEqual(entry["cost_partial"], entry["cost_total"])
+
+    def test_the_report_labels_partial_cost_with_its_coverage(self) -> None:
+        text = render(pair_trials("h", "m", [True, True, True], [0.1, None, 0.3]))
+        self.assertIn("2/3", text)
+
     def test_zero_passes_have_infinite_cost_and_no_interval(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [False, False]), "auto")
         self.assertEqual((entry["cost_per_solved"], entry["cost_per_solved_ci_low"]), (math.inf, None))
@@ -399,8 +420,16 @@ class ToolCallStatisticsTests(unittest.TestCase):
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
         self.assertEqual(
-            list(entry)[-5:],
-            ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost", "rerun_disagreement"],
+            list(entry)[-7:],
+            [
+                "tool_calls_per_run",
+                "tool_calls_per_solved",
+                "errors",
+                "wasted_cost",
+                "rerun_disagreement",
+                "cost_known",
+                "cost_partial",
+            ],
         )
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
@@ -613,14 +642,15 @@ class NoiseColumnTests(unittest.TestCase):
         row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| - |"), row)
 
-    def test_noise_is_the_last_csv_column_and_unknown_is_empty(self) -> None:
+    def test_noise_comes_before_the_cost_coverage_columns_and_unknown_is_empty(self) -> None:
         path: Path = fixtures.tmpdir(self) / "s.csv"
         write_csv(aggregate(self.trials(2, 4), "auto"), path)
         header, row = path.read_text().splitlines()
-        self.assertEqual(header.split(",")[-3:], ["errors", "wasted_cost", "rerun_disagreement"])
-        self.assertEqual(row.split(",")[-1], "0.2")
+        columns = header.split(",")
+        self.assertEqual(columns[-5:-2], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-3], "0.2")
         write_csv(aggregate(self.trials(1, 0), "auto"), path)
-        self.assertEqual(path.read_text().splitlines()[1].split(",")[-1], "")
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-3], "")
 
 
 if __name__ == "__main__":
