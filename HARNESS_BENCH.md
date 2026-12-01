@@ -10447,6 +10447,13 @@ suites/examples-capability/path-traversal-fix/repo/tests/__init__.py
 suites/examples-capability/path-traversal-fix/repo/tests/test_extract.py
 suites/examples-capability/path-traversal-fix/solution/archive_tools/extract.py
 suites/examples-capability/suite.json
+suites/examples-more/duration-parser/hidden_tests/test_hidden_duration.py
+suites/examples-more/duration-parser/repo/durations.py
+suites/examples-more/duration-parser/solution/durations.py
+suites/examples-more/pagination-bug/hidden_tests/test_hidden_pagination.py
+suites/examples-more/pagination-bug/repo/paginate.py
+suites/examples-more/pagination-bug/solution/paginate.py
+suites/examples-more/suite.json
 suites/regression/fizzbuzz/hidden_tests/test_hidden.py
 suites/regression/fizzbuzz/repo/fizzbuzz.py
 suites/regression/fizzbuzz/solution/fizzbuzz.py
