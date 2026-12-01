@@ -10,7 +10,7 @@
       "repo": "fizzbuzz/repo",
       "prompt": "The function fizzbuzz in fizzbuzz.py has bugs. Fix it so fizzbuzz(n) returns 'Fizz' for multiples of 3, 'Buzz' for multiples of 5, 'FizzBuzz' for multiples of both, and str(n) otherwise. Do not ask questions.",
       "hidden_tests": "fizzbuzz/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden.py",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "fizzbuzz/solution",
       "protected_paths": [],
       "tags": [
