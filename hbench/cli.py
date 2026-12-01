@@ -29,6 +29,7 @@ from hbench.profiles import apply_litellm_profile
 from hbench.report import COST_SOURCES
 from hbench.results import ResumeError, read_run
 from hbench.sinks.feed import SinkFeed
+from hbench.stats import DEFAULT_NOISE_MARGIN_PP
 from hbench.suites import Suite, SuiteError, load_suite, suite_label, suite_tasks
 
 MAX_SPEC_BYTES = 64 * 1024  # a spec is a few hundred bytes; a bigger input is not one
@@ -50,8 +51,9 @@ _DESCRIPTION = (
     "  python3 -m hbench plan      --config C [--only H...] [--reps N] [--run RUN_ID]   # a TrialSpec per line\n"
     "  python3 -m hbench run-trial --config C [--allow-unsandboxed] --spec FILE|-   # run one spec, print the result\n"
     "  python3 -m hbench finish    --config C --run RUN_ID [--no-report]   # close the run, write the report\n"
-    "  python3 -m hbench compare   RUN_A RUN_B [--alpha 0.05] [--json] [--fail-on-regression]   # run directories\n"
+    "  python3 -m hbench compare   RUN_A RUN_B [--alpha 0.05] [--noise-margin PP] [--json] [--fail-on-regression]\n"
     "  python3 -m hbench recommend RUN_DIR [--min-pass-rate P] [--max-cost-per-solved USD] [--write-target FILE]\n"
+    "                              [--noise-margin PP]\n"
     "  python3 -m hbench gate      RUN_DIR --min-pass-rate P (--target FILE | --harness H --model M)   # CI gate\n\n"
     "Add --litellm to run, report or reconcile for the LiteLLM-only benchmark."
 )
@@ -99,6 +101,17 @@ def _add_cost_source(p: argparse.ArgumentParser) -> None:
     p.add_argument("--litellm", action="store_true", help="use the LiteLLM (gateway) cost, as the LiteLLM report does")
 
 
+def _add_noise_margin(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--noise-margin",
+        type=float,
+        default=DEFAULT_NOISE_MARGIN_PP,
+        metavar="PP",
+        help="percentage points a difference may exceed the rerun noise and still count as within it "
+        f"(default {DEFAULT_NOISE_MARGIN_PP:g})",
+    )
+
+
 def _add_decision_commands(sub: Any) -> None:
     """`compare`, `recommend` and `gate` (ADR 0013): they read run directories and need no config."""
     compare = sub.add_parser("compare", help="compare two runs: ranking diff and paired regressions")
@@ -106,6 +119,7 @@ def _add_decision_commands(sub: Any) -> None:
     compare.add_argument("run_b", metavar="RUN_B", help="the run directory to check against the baseline")
     _add_cost_source(compare)
     compare.add_argument("--alpha", type=float, default=0.05, help="significance of the McNemar test (default 0.05)")
+    _add_noise_margin(compare)
     compare.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     compare.add_argument(
         "--fail-on-regression", action="store_true", help="exit 1 when a target regressed (default: exit 0)"
@@ -117,6 +131,7 @@ def _add_decision_commands(sub: Any) -> None:
     recommend.add_argument("--max-cost-per-solved", type=float, metavar="USD")
     recommend.add_argument("--max-cost-per-run", type=float, metavar="USD")
     recommend.add_argument("--max-latency-s", type=float, metavar="S", help="average wall time per run")
+    _add_noise_margin(recommend)
     recommend.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     recommend.add_argument("--write-target", metavar="FILE", help="write the pick as a target file (JSON)")
     gate = sub.add_parser("gate", help="CI gate: exit 1 when the target's pass rate on a suite is too low")
@@ -515,7 +530,7 @@ def _compare(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     source = _cost_source(parser, args)
     runs = [_read_run_or_exit("compare", path) for path in (args.run_a, args.run_b)]
     try:
-        comparison = decide.compare(runs[0], runs[1], source, args.alpha)
+        comparison = decide.compare(runs[0], runs[1], source, args.alpha, args.noise_margin)
     except ValueError as e:
         sys.exit(f"compare: {e}")
     if args.json:
@@ -537,7 +552,7 @@ def _recommend(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
             max_cost_per_run=args.max_cost_per_run,
             max_latency_s=args.max_latency_s,
         )
-        recommendation = decide.recommend(info, trials, constraints, source)
+        recommendation = decide.recommend(info, trials, constraints, source, args.noise_margin)
         output = (
             json.dumps(decide.recommendation_json(recommendation), indent=2, sort_keys=True, allow_nan=False)
             if args.json

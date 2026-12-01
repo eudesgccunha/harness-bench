@@ -1,5 +1,7 @@
 """Tests for `hbench.decide`: recommend, the target file and the CI gate (trials are built in memory)."""
 
+import dataclasses
+import hashlib
 import json
 import unittest
 from datetime import UTC, datetime
@@ -27,6 +29,9 @@ def make(
     """One trial; `cost=None` is an unknown cost."""
     costs = Costs() if cost is None else Costs(price_table=cost)
     return trial(
+        trial_id=hashlib.sha256(f"{harness}/{model}/{task}/{rep}".encode()).hexdigest()[
+            :16
+        ],  # one id per trial: readers keep the last line of an id
         target=target(harness=harness, model=model),
         task_id=task,
         rep=rep,
@@ -39,6 +44,7 @@ def make(
 def null_trial(task: str = "suite/a", harness: str = "null") -> TrialResult:
     """What the `null` harness records: zero tokens, a real 0.0 cost and a real 0 tool calls."""
     return trial(
+        trial_id=hashlib.sha256(f"null/{harness}/{task}".encode()).hexdigest()[:16],
         target=target(harness=harness, model="none" if harness == "null" else "m"),
         task_id=task,
         status=TrialStatus.FAILED,
@@ -360,14 +366,13 @@ class GateTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("below the minimum 80%", result.message)
 
-    def test_error_and_timeout_trials_count_as_failed(self) -> None:
+    def test_timeout_trials_count_as_failed(self) -> None:
         trials = [
             make("claude", "m", "regression/a", True),
-            make("claude", "m", "regression/b", False, status=TrialStatus.ERROR),
             make("claude", "m", "regression/c", False, status=TrialStatus.TIMEOUT),
         ]
-        result = self.gate(self.info(), trials, 0.5)
-        self.assertEqual((result.ok, result.solved, result.runs), (False, 1, 3))
+        result = self.gate(self.info(), trials, 0.6)
+        self.assertEqual((result.ok, result.solved, result.runs), (False, 1, 2))
 
     def test_it_fails_closed_on_an_unfinished_run(self) -> None:
         result = self.gate(run_info(finished_at=None), self.trials(), 0.0)
@@ -437,10 +442,6 @@ class CompareTests(unittest.TestCase):
         self.assertFalse(better.has_regression)
         mixed = compare(sweep("x", [True] * 6 + [False] * 6), sweep("x", [False] * 6 + [True] * 6))
         self.assertEqual((mixed.has_regression, len(mixed.task_regressions)), (False, 6))
-
-    def test_an_error_trial_counts_as_failed(self) -> None:
-        errors = [make("x", "m", f"s/t{i}", False, status=TrialStatus.ERROR) for i in range(6)]
-        self.assertTrue(compare(sweep("x", [True] * 6), errors).has_regression)
 
     def test_only_pairs_present_in_both_runs_are_paired(self) -> None:
         cmp = compare(sweep("x", [True] * 6), sweep("x", [False] * 6, tasks=10))
@@ -586,3 +587,179 @@ class CompareTests(unittest.TestCase):
         for bad in (0.0, 1.0, -0.5, float("nan")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 compare(sweep("x", [True]), sweep("x", [True]), alpha=bad)
+
+
+class ErrorTrialTests(unittest.TestCase):
+    def test_gate_fails_closed_on_error_trial(self) -> None:
+        trials = [
+            make("claude", "m", "regression/a", True),
+            make("claude", "m", "regression/b", True, status=TrialStatus.ERROR),
+        ]
+        info = finished(targets=(target(harness="claude", model="m"),))
+        result = decide.gate(info, trials, "claude", "m", "regression", 0.0)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.message, "claude/m has 1 error trial(s) left after retries on suite 'regression'")
+
+    def test_compare_ignores_error_trials(self) -> None:
+        a = [make("x", "m", "s/a", False, status=TrialStatus.ERROR)] + sweep("x", [True] * 6, tasks=1)
+        b = [make("x", "m", "s/a", True)] + sweep("x", [True] * 6, tasks=1)
+        cmp = compare(a, b)
+        self.assertFalse(cmp.has_regression)
+        (row,) = cmp.targets
+        self.assertEqual((row["a"]["runs"], row["b"]["runs"]), (6, 7))
+
+    def test_compare_error_in_b_is_not_a_loss(self) -> None:
+        a = sweep("x", [True] * 6)
+        b = [make("x", "m", f"s/t{i}", False, status=TrialStatus.ERROR) for i in range(6)]
+        self.assertFalse(compare(a, b).has_regression)
+
+    def test_null_harness_detection_ignores_error_trials(self) -> None:
+        trials = [
+            null_trial(),
+            null_trial("suite/b"),
+            make("null", "none", "s/c", False, status=TrialStatus.ERROR),
+            make("real", "m", "s/a", False, status=TrialStatus.ERROR, cost=0.0),
+        ]
+        self.assertEqual(decide.null_harnesses(trials), frozenset({"null"}))
+
+    def test_a_harness_with_only_zero_usage_error_trials_is_not_null(self) -> None:
+        errored = [make("real", "m", "s/a", False, status=TrialStatus.ERROR, cost=0.0)]
+        self.assertEqual(decide.null_harnesses(errored), frozenset())
+
+
+class CompareUnscoredWarningTests(unittest.TestCase):
+    def test_an_all_error_target_is_warned_about_in_data_and_markdown(self) -> None:
+        a = sweep("x", [True] * 2)
+        b = [make("x", "m", f"s/t{i}", False, status=TrialStatus.ERROR) for i in range(2)]
+        cmp = compare(a, b)
+        expected = f"x/m has no scored trials in run {'b' * 32} (2 error trial(s))"
+        self.assertEqual(cmp.warnings, (expected,))
+        self.assertFalse(cmp.has_regression)
+        md = decide.render_comparison(cmp)
+        self.assertIn(f"- **Warning:** {expected}", md.split("## Comparability")[1].split("## Ranking")[0])
+
+    def test_warnings_list_run_a_before_run_b_sorted_by_target(self) -> None:
+        err = TrialStatus.ERROR
+        a = [make("z", "m", "s/t0", False, status=err), make("y", "m", "s/t0", False, status=err)] + sweep("x", [True])
+        b = [make("w", "m", "s/t0", False, status=err)] + sweep("x", [True])
+        self.assertEqual(
+            compare(a, b).warnings,
+            (
+                f"y/m has no scored trials in run {'a' * 32} (1 error trial(s))",
+                f"z/m has no scored trials in run {'a' * 32} (1 error trial(s))",
+                f"w/m has no scored trials in run {'b' * 32} (1 error trial(s))",
+            ),
+        )
+
+    def test_a_target_scored_in_both_runs_adds_no_such_warning(self) -> None:
+        err = [make("x", "m", "s/t0", False, status=TrialStatus.ERROR, rep=1)]
+        a = sweep("x", [True] * 2)
+        self.assertEqual(compare(a, a).warnings, ())
+        self.assertEqual(compare(a[1:] + err, a).warnings, ())
+
+
+def reps_of(harness: str, pattern: dict[int, tuple[bool, bool]], tasks: int, default: tuple[bool, bool]) -> list[Any]:
+    """`tasks` tasks x 2 reps of `harness/m`; `pattern` overrides the (rep 1, rep 2) outcomes of some tasks."""
+    out = []
+    for i in range(tasks):
+        first, second = pattern.get(i, default)
+        out += [make(harness, "m", f"s/t{i}", first, rep=1), make(harness, "m", f"s/t{i}", second, rep=2)]
+    return out
+
+
+def noise_runs() -> tuple[list[Any], list[Any]]:
+    """100 tasks x 2 reps of one target. Run A: 22 tasks flip between reps (rerun 22%), the rest pass.
+    Run B: the same 22 flip, and 24 other tasks fail twice. Cross disagreement: 48 of 200 runs = 24%."""
+    flips = {i: (True, False) for i in range(22)}
+    a = reps_of("x", flips, 100, (True, True))
+    b = reps_of("x", {**flips, **{i: (False, False) for i in range(22, 46)}}, 100, (True, True))
+    return a, b
+
+
+class NoiseTests(unittest.TestCase):
+    def test_compare_flags_difference_within_noise(self) -> None:
+        a, b = noise_runs()
+        cmp = compare(a, b, noise_margin=3.0)
+        (row,) = cmp.targets
+        self.assertAlmostEqual(row["cross_disagreement"], 0.24)
+        self.assertAlmostEqual(row["rerun_disagreement"], 0.22)
+        self.assertIs(row["within_noise"], True)
+        self.assertIn("- x/m: difference within rerun noise (cross 24%, rerun 22%)", decide.render_comparison(cmp))
+        lines = decide.render_comparison(cmp).splitlines()
+        i = next(n for n, line in enumerate(lines) if "within rerun noise" in line)
+        self.assertEqual((lines[i - 1], lines[i - 2].startswith("|")), ("", True))  # the note is apart from the table
+        self.assertTrue(cmp.has_regression)  # McNemar still decides; the note sits beside it
+        self.assertEqual(cmp.to_dict()["targets"][0]["within_noise"], True)
+
+    def test_timeouts_do_not_count_in_the_cross_noise(self) -> None:
+        def run(second: TrialStatus) -> list[Any]:
+            return [
+                make("x", "m", f"s/t{i}", rep == 1, rep=rep, status=TrialStatus.PASSED if rep == 1 else second)
+                for i in range(20)
+                for rep in (1, 2)
+            ]
+
+        cmp = compare(run(TrialStatus.TIMEOUT), run(TrialStatus.TIMEOUT))
+        (row,) = cmp.targets
+        self.assertIsNone(row["rerun_disagreement"])
+        allout = [make("x", "m", f"s/t{i}", False, status=TrialStatus.TIMEOUT) for i in range(20)]
+        self.assertIsNone(compare(allout, allout).targets[0]["cross_disagreement"])  # timeouts are not 20 tasks
+        self.assertIsNotNone(compare(run(TrialStatus.FAILED), run(TrialStatus.FAILED)).targets[0]["cross_disagreement"])
+
+    def test_compare_margin_decides_the_note(self) -> None:
+        a, b = noise_runs()
+        cmp = compare(a, b, noise_margin=0)
+        self.assertIs(cmp.targets[0]["within_noise"], False)
+        self.assertNotIn("within rerun noise", decide.render_comparison(cmp))
+
+    def test_compare_rejects_a_bad_margin(self) -> None:
+        a, b = noise_runs()
+        for bad in (-1.0, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "noise_margin"):
+                compare(a, b, noise_margin=bad)
+        with self.assertRaisesRegex(ValueError, "noise_margin"):
+            decide.recommend(finished(), a, decide.Constraints(), "auto", noise_margin=-1.0)
+
+    def test_compare_no_note_below_minimum_data(self) -> None:
+        a = reps_of("x", {i: (True, False) for i in range(5)}, 10, (True, True))
+        b = reps_of("x", {i: (False, False) for i in range(5, 9)}, 10, (True, True))
+        cmp = compare(a, b)
+        (row,) = cmp.targets
+        self.assertIsNone(row["cross_disagreement"])
+        self.assertIsNone(row["rerun_disagreement"])
+        self.assertIs(row["within_noise"], False)
+        self.assertNotIn("within rerun noise", decide.render_comparison(cmp))
+
+    def test_recommend_lists_noisy_targets(self) -> None:
+        trials = [
+            *[
+                dataclasses.replace(t, usage=usage(costs=Costs(price_table=c)))
+                for c, ts in (
+                    (0.1, reps_of("h1", {i: (True, False) for i in range(4)}, 20, (True, True))),
+                    (0.5, reps_of("h2", {i: (True, False) for i in range(4, 8)}, 20, (True, True))),
+                )
+                for t in ts
+            ],
+        ]
+        rec = decide.recommend(finished(), trials, decide.Constraints(), "auto", noise_margin=3.0)
+        assert rec.pick is not None
+        self.assertEqual(rec.pick.name, "h1/m")
+        self.assertEqual(rec.noisy, ("h2/m",))
+        self.assertIn(
+            "**Warning:** within rerun noise of h2/m: the pick is not clearly better. "
+            "Run more repetitions before a switch.",
+            decide.render_recommendation(rec),
+        )
+        self.assertEqual(decide.recommendation_json(rec)["noisy"], ["h2/m"])
+        quiet = decide.recommend(finished(), trials, decide.Constraints(), "auto", noise_margin=0)
+        self.assertEqual(quiet.noisy, ())
+        self.assertNotIn("within rerun noise", decide.render_recommendation(quiet))
+
+    def test_recommend_skips_ineligible_and_clear_differences(self) -> None:
+        a = reps_of("h1", {i: (True, False) for i in range(4)}, 20, (True, True))
+        far = reps_of("h2", {i: (False, False) for i in range(10)}, 20, (True, True))
+        rec = decide.recommend(finished(), a + far, decide.Constraints(), "auto")
+        self.assertEqual(rec.noisy, ())
+        rec = decide.recommend(finished(), a + far, decide.Constraints(min_pass_rate=0.99), "auto")
+        self.assertIsNone(rec.pick)
+        self.assertEqual(rec.noisy, ())

@@ -218,6 +218,23 @@ class RunTrialTests(ApiTestCase):
         self.assertEqual(len(read_run(self.run_dir(run.run_id))[1]), 1)
         self.assertEqual(len(rows_of(self.base)), 1)
 
+    def test_an_error_trial_is_run_again(self) -> None:
+        self.cfg["matrix"] = [{"harness": "claude", "model": "rate-limit"}]
+        self.config = self.write_config()
+        run, specs = self.start()
+        with fixtures.quiet():
+            first = api.run_trial(self.config, specs[0], allow_unsandboxed=True)
+        self.assertFalse(first.scored)
+        with (
+            fixtures.quiet(),
+            mock.patch.object(hb, "run_trial_isolated", wraps=hb.run_trial_isolated) as spy,
+        ):
+            second = api.run_trial(self.config, specs[0], allow_unsandboxed=True)
+        spy.assert_called_once()
+        self.assertFalse(second.scored)
+        self.assertEqual(second.trial_id, first.trial_id)
+        self.assertEqual(read_run(self.run_dir(run.run_id))[1][-1], second)
+
     def test_two_workers_that_ran_the_same_trial_leave_one_record(self) -> None:
         run, specs = self.start(only=["claude"])
         with fixtures.quiet():

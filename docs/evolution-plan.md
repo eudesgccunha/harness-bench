@@ -215,6 +215,10 @@ class TrialResult:
 Important distinction: `ERROR` (infrastructure) does not count as an agent failure. It
 goes into a separate metric and does not pollute the ranking.
 
+- [x] `ERROR` status: infrastructure failures are retried, kept out of the ranking and shown as wasted cost, with a
+  `termination_reason` (contract 1.6.0; [ADR 0014](adr/0014-termination-reason-and-error-status.md)). `run --resume`
+  runs `error` trials again. The report adds a `Noise` column ([ADR 0015](adr/0015-rerun-noise-baseline.md)).
+
 ---
 
 ## 4. Phases

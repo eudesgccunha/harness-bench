@@ -38,11 +38,13 @@ _UPSERT_TRIAL = """
 INSERT INTO trials (trial_id, run_id, task_id, suite_version, harness, harness_version, model, target_id, rep, status,
                     passed, latency_s, started_at, agent_exit_code, sandboxed, image_digest, run_tag, usage_parsed,
                     input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, turns,
-                    tool_calls, cost_usd, cost_source, cost_gateway, cost_price_table, cost_harness)
+                    tool_calls, cost_usd, cost_source, cost_gateway, cost_price_table, cost_harness,
+                    termination_reason)
 VALUES (:trial_id, :run_id, :task_id, :suite_version, :harness, :harness_version, :model, :target_id, :rep, :status,
         :passed, :latency_s, :started_at, :agent_exit_code, :sandboxed, :image_digest, :run_tag, :usage_parsed,
         :input_tokens, :output_tokens, :reasoning_tokens, :cache_read_tokens, :cache_write_tokens, :turns,
-        :tool_calls, :cost_usd, :cost_source, :cost_gateway, :cost_price_table, :cost_harness)
+        :tool_calls, :cost_usd, :cost_source, :cost_gateway, :cost_price_table, :cost_harness,
+        :termination_reason)
 ON CONFLICT (trial_id) DO UPDATE SET
     run_id = excluded.run_id,
     task_id = excluded.task_id,
@@ -72,7 +74,8 @@ ON CONFLICT (trial_id) DO UPDATE SET
     cost_source = excluded.cost_source,
     cost_gateway = excluded.cost_gateway,
     cost_price_table = excluded.cost_price_table,
-    cost_harness = excluded.cost_harness
+    cost_harness = excluded.cost_harness,
+    termination_reason = excluded.termination_reason
 """
 
 _INSERT_GRADER = """
@@ -130,6 +133,7 @@ def trial_row(trial: TrialResult) -> dict[str, Any]:
         "cost_gateway": costs.gateway,
         "cost_price_table": costs.price_table,
         "cost_harness": costs.harness,
+        "termination_reason": trial.termination_reason.value if trial.termination_reason else None,
     }
 
 
@@ -175,6 +179,14 @@ class SqliteSink:
         db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S)
         self._db = db
         db.executescript(schema)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(trials)")}
+        if "termination_reason" not in columns:  # a database made before the column existed keeps its rows
+            try:
+                with db:
+                    db.execute("ALTER TABLE trials ADD COLUMN termination_reason TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another process added it since the check: done
+                    raise
         with db:
             db.execute(_UPSERT_RUN, run_row(info))
 

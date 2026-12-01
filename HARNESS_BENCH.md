@@ -501,7 +501,8 @@ from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
 from hbench.core.ids import new_run_id, sha256_json, trial_id  # noqa: E402
-from hbench.core.models import GraderResult, RunInfo, Target, TrialResult  # noqa: E402
+from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
+from hbench.termination import classify_agent  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, Change, GradeContext, GradePlan, compose, grade_plan  # noqa: E402
 from hbench.results import HEARTBEAT_FILE, Heartbeat, ResumeError, RunWriter, apply_gateway_costs  # noqa: E402
 from hbench.results import locked_append  # noqa: E402
@@ -509,7 +510,7 @@ from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noq
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
 from hbench.graders.base import LogStep, RunStep, discard_log  # noqa: E402
-from hbench.judge import GatewayJudge, Judge, JudgeError  # noqa: E402
+from hbench.judge import GatewayJudge, Judge, JudgeError, JudgeVerdict, Rubric  # noqa: E402
 from hbench.net import NoRedirect, url_allowed  # noqa: E402
 from hbench.plugins import PluginError, redactor_for  # noqa: E402
 from hbench.runners.base import HarnessRunner, ParseUsage, build_argv  # noqa: E402
@@ -1206,11 +1207,16 @@ def build_cmd(template: list[str], model: str, prompt: str) -> list[str]:
     return build_argv(template, model, prompt)
 
 
-def done_keys(results_path: Path) -> set[tuple[Any, ...]]:
+def done_keys(results_path: Path, *, with_errors: bool = False) -> set[tuple[Any, ...]]:
+    """The (task, harness, model, rep) of the rows in `results.jsonl`. A row of an infrastructure error is not done:
+    a resume runs it again (`with_errors` keeps it)."""
     keys = set()
     if results_path.exists():
+        infra = {reason.value for reason in INFRA_REASONS}
+        latest: dict[tuple[Any, ...], bool] = {}
         for obj in json_lines(results_path.read_text()):
-            keys.add((obj["task"], obj["harness"], obj["model"], obj["rep"]))
+            latest[(obj["task"], obj["harness"], obj["model"], obj["rep"])] = obj.get("termination_reason") in infra
+        keys = {key for key, is_error in latest.items() if with_errors or not is_error}
     return keys
 
 
@@ -1341,6 +1347,27 @@ def grader_logger(logs_dir: Path, tag: str, secrets: Iterable[str]) -> Callable[
     return log_for
 
 
+def note_judge_failure(infra: list[TerminationReason]) -> None:
+    if TerminationReason.GRADER_ERROR not in infra:
+        infra.append(TerminationReason.GRADER_ERROR)
+
+
+class _JudgeWatch:
+    """A judge that reports its `JudgeError`s to `infra`, also when the grader that asked handles them itself."""
+
+    def __init__(self, judge: Judge, infra: list[TerminationReason]) -> None:
+        self.model = judge.model
+        self._judge = judge
+        self._infra = infra
+
+    def score(self, rubric: Rubric, artifact: str) -> JudgeVerdict:
+        try:
+            return self._judge.score(rubric, artifact)
+        except JudgeError:
+            note_judge_failure(self._infra)
+            raise
+
+
 def grade_trial(
     plan: GradePlan,
     task: Mapping[str, Any],
@@ -1350,13 +1377,18 @@ def grade_trial(
     run_for: Callable[[str], RunStep],
     judge: Judge | None = None,
     log_for: Callable[[str], LogStep] | None = None,
+    infra: list[TerminationReason] | None = None,
 ) -> tuple[bool, list[GraderResult]]:
     """Run the task's graders over the finished workdir and compose them: `(passed, results)`.
 
     `run_for(prefix)` gives a grader its `run`: the engine's `run_step`, with log names starting at `prefix`.
     `log_for(stem)` gives it a redacted log file (none: the text is dropped) and `judge` the LLM judge of the run.
-    A grader that raises fails (only its exception type is printed, since the message may hold agent output)."""
+    A grader that raises fails (only its exception type is printed, since the message may hold agent output).
+    When the judge fails (`JudgeError`, also the one a grader handles itself) and `infra` is given, `GRADER_ERROR` is
+    appended to it: the grader is still counted as failed, but the trial is the infrastructure's, not the agent's."""
     results = []
+    if infra is not None and judge is not None:
+        judge = _JudgeWatch(judge, infra)
     for index, grader in enumerate(plan.graders):
         prefix = "" if grader.name == "hidden_tests" else f"grader-{index}-"
         ctx = GradeContext(
@@ -1371,6 +1403,8 @@ def grade_trial(
         try:
             results.append(grader.grade(ctx))
         except Exception as e:
+            if infra is not None and isinstance(e, JudgeError):
+                note_judge_failure(infra)
             print(f"warning: grader {grader.name} failed with {type(e).__name__}; counted as failed")
             results.append(GraderResult(grader=grader.name, grader_version=grader.version, passed=False, score=0.0))
     passed, _ = compose(results, plan.mode, plan.weights, plan.threshold)
@@ -1609,8 +1643,11 @@ def discard_leftovers(heartbeat_path: Path) -> None:
 def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
     """Write the `results.jsonl` row of every trial of the run that has none: a run killed between the two files."""
     done = done_keys(results_path)
+    recorded = done_keys(results_path, with_errors=True)
     for trial in writer.trials():
-        if (trial.task_id, trial.target.harness, trial.target.model, trial.rep) not in done:
+        key = (trial.task_id, trial.target.harness, trial.target.model, trial.rep)
+        # an `error` trial whose row is an error row is in place; a scored trial needs a row that is not one
+        if key not in (done if trial.scored else recorded):
             locked_append(results_path, json.dumps(row_from_trial(trial)) + "\n")
 
 
@@ -1745,17 +1782,39 @@ def run_trial_isolated(
                 shutil.rmtree(work_root, ignore_errors=True)
 
 
-def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
-    """One trial: workdir, setup, baseline, agent, audit diff, protected paths, graders; then its two result rows
-    (`trials.jsonl` first, flushed to disk, so a crash between the two can only lose the legacy row). The trial's
+MAX_INFRA_RETRIES = 2  # runs again of a trial that ended by an infrastructure failure (ADR 0014)
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    """What one attempt at a trial left behind: its legacy row and graders."""
+
+    row: dict[str, Any]
+    grader_results: list[GraderResult]
+    test_timed_out: bool
+    reason: TerminationReason
+    lost: bool = False  # a container could not be shown to be gone: it may still run, so the attempt is not repeated
+
+
+def classify_agent_end(runner: HarnessRunner, rc: int, timed_out: bool, stdout: str, stderr: str) -> TerminationReason:
+    """Why the agent process ended: the runner's hint (when it has one) and the generic rules of `classify_agent`."""
+    hint_for = getattr(runner, "termination_hint", None)
+    hint = hint_for(stdout, stderr, rc) if hint_for else None
+    return classify_agent(rc, timed_out, stdout, stderr, hint)
+
+
+def _trial_tag(planned: _Planned) -> str:
+    return f"{safe(planned.task['id'])}__{safe(planned.hname)}__{safe(planned.model)}__r{planned.rep}"
+
+
+def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
+    """One attempt at a trial: workdir, setup, baseline, agent, audit diff, protected paths, graders. The attempt's
     sandbox session is always destroyed."""
     task, h, hname, model, rep = planned.task, planned.harness, planned.hname, planned.model, planned.rep
     runner, price = planned.runner, planned.price
     cmd = runner.command(model, task["prompt"])
     m.heartbeat.beat(tid, "setup")
-    if m.resuming:
-        m.sandbox.reclaim(tid)  # a container the killed run left running for this very trial
-    tag = f"{safe(task['id'])}__{safe(hname)}__{safe(model)}__r{rep}"
+    tag = _trial_tag(planned)
     workdir = m.work_root / tag
     run_tag = f"bench-{datetime.now().strftime('%Y%m%d%H%M%S')}-{tag}"
     cmd_env = base_env(m.cfg)
@@ -1769,81 +1828,109 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
     prepare_workdir(task, m.base, workdir)
     env_file = m.work_root / f".{tag}.env"
     env_file.unlink(missing_ok=True)  # the env file of a killed run holds secrets
-    session = m.sandbox.create(workdir, tid)
+    rc: int | None = None
+    timed_out = False
+    stdout = stderr = ""
+    t0 = time.time()
+    wall: float | None = None
+    usage = empty_usage()
+    parse_ok = False
+    passed = False
+    grader_results: list[GraderResult] = []
+    infra: list[TerminationReason] = []  # what the grading reports as the infrastructure's fault
+    container_failed = False
     lost: list[str] = []  # why a step's container could not be shown to be gone: the trial then fails closed
     try:
-        if task.get("setup"):
-            run_step(
-                session,
-                task["setup"],
-                cmd_env,
-                task.get("setup_timeout", 900),
-                m.logs_dir / f"{tag}.setup.log",
-                workdir,
-                env_file,
-                secrets,
-                lost,
-            )
-        runner.prepare(workdir)
-        git_dir = m.git_root / f"{tag}.git"
-        baseline = make_baseline(workdir, git_dir)
-        snap = m.work_root / f".{tag}.protected"
-        if snap.exists():
-            rmtree_inside(snap, m.work_root)
-        snap.mkdir()
-        snapshot_protected(task, workdir, snap)
-
-        print(f"run   {tag}", flush=True)
-        m.heartbeat.beat(tid, "agent")
-        t0 = time.time()
-        write_env_file(agent_env, env_file)
+        session = m.sandbox.create(workdir, tid)
         try:
-            rc, timed_out, stdout, stderr = run_proc(
-                wrap(session, cmd, env_file),
-                workdir,
-                agent_env,
-                task.get("timeout", m.cfg.get("timeout", 1800)),
-            )
+            if task.get("setup"):
+                run_step(
+                    session,
+                    task["setup"],
+                    cmd_env,
+                    task.get("setup_timeout", 900),
+                    m.logs_dir / f"{tag}.setup.log",
+                    workdir,
+                    env_file,
+                    secrets,
+                    lost,
+                )
+            runner.prepare(workdir)
+            git_dir = m.git_root / f"{tag}.git"
+            baseline = make_baseline(workdir, git_dir)
+            snap = m.work_root / f".{tag}.protected"
+            if snap.exists():
+                rmtree_inside(snap, m.work_root)
+            snap.mkdir()
+            snapshot_protected(task, workdir, snap)
+
+            print(f"run   {tag}", flush=True)
+            m.heartbeat.beat(tid, "agent")
+            t0 = time.time()
+            write_env_file(agent_env, env_file)
+            try:
+                rc, timed_out, stdout, stderr = run_proc(
+                    wrap(session, cmd, env_file),
+                    workdir,
+                    agent_env,
+                    task.get("timeout", m.cfg.get("timeout", 1800)),
+                )
+            finally:
+                env_file.unlink(missing_ok=True)
+                end_step_or_record(
+                    session, lost
+                )  # the agent's container must be gone before anything reads the workdir
+            wall = time.time() - t0
+            (m.logs_dir / f"{tag}.agent.jsonl").write_text(redact(stdout, secrets))
+            (m.logs_dir / f"{tag}.agent.stderr").write_text(redact(stderr, secrets))
+
+            parsed = runner.parse_usage(stdout)
+            parse_ok = parsed is not None
+            usage = parsed or empty_usage()
+
+            # Captured before the protected paths are restored: an edit there must still count as a change.
+            changes = UNKNOWN_CHANGES if lost else collect_changes(baseline)
+            save_diff(baseline, m.logs_dir / f"{tag}.diff", secrets=secrets)
+            rmtree_inside(git_dir, m.git_root)
+            restore_protected(task, workdir, snap)
+            rmtree_inside(snap, m.work_root)
+
+            run_for = step_runner(session, m.logs_dir, tag, workdir, env_file, secrets, cmd_env, lost)
+
+            m.heartbeat.beat(tid, "grade")
+            judge = make_judge(m.cfg, secrets, m.redactor)
+            if not lost:  # a container that may still write to the workdir is never graded
+                passed, grader_results = grade_trial(
+                    m.plans[task["id"]],
+                    task,
+                    m.base,
+                    workdir,
+                    changes,
+                    run_for,
+                    judge,
+                    grader_logger(m.logs_dir, tag, secrets),
+                    infra,
+                )
+            passed = passed and not lost  # also when it was a grader's own container
         finally:
-            env_file.unlink(missing_ok=True)
-            end_step_or_record(session, lost)  # the agent's container must be gone before anything reads the workdir
-        wall = time.time() - t0
-        (m.logs_dir / f"{tag}.agent.jsonl").write_text(redact(stdout, secrets))
-        (m.logs_dir / f"{tag}.agent.stderr").write_text(redact(stderr, secrets))
-
-        usage = runner.parse_usage(stdout)
-        parse_ok = usage is not None
-        usage = usage or empty_usage()
-
-        # Captured before the protected paths are restored: an edit there must still count as a change.
-        changes = UNKNOWN_CHANGES if lost else collect_changes(baseline)
-        save_diff(baseline, m.logs_dir / f"{tag}.diff", secrets=secrets)
-        rmtree_inside(git_dir, m.git_root)
-        restore_protected(task, workdir, snap)
-        rmtree_inside(snap, m.work_root)
-
-        run_for = step_runner(session, m.logs_dir, tag, workdir, env_file, secrets, cmd_env, lost)
-
-        m.heartbeat.beat(tid, "grade")
-        judge = make_judge(m.cfg, secrets, m.redactor)
+            destroy_or_warn(session, tag)
+    except SandboxError as e:  # the sandbox failed inside this trial (not its config, which `make_sandbox` checks)
+        print(f"warning: {tag}: the sandbox failed: {redact(str(e), secrets)}")
+        container_failed = True
         passed = False
-        grader_results: list[GraderResult] = []  # a container that may still write to the workdir is never graded
-        if not lost:
-            passed, grader_results = grade_trial(
-                m.plans[task["id"]],
-                task,
-                m.base,
-                workdir,
-                changes,
-                run_for,
-                judge,
-                grader_logger(m.logs_dir, tag, secrets),
-            )
-        passed = passed and not lost  # also when it was a grader's own container
-    finally:
-        destroy_or_warn(session, tag)
-    m.heartbeat.beat(tid, "record")
+    if wall is None:
+        wall = time.time() - t0
     test_to = any(r.timed_out for r in grader_results)
+    if container_failed:
+        reason = TerminationReason.CONTAINER_START
+    elif rc is not None and (rc != 0 or timed_out):
+        reason = classify_agent_end(runner, rc, timed_out, stdout, stderr)
+    elif infra and not test_to:  # a hidden test that timed out stays a timeout
+        reason = infra[0]
+    else:
+        reason = TerminationReason.NONE
+    if passed and reason in INFRA_REASONS:  # a trial that passed is never an infrastructure error
+        reason = TerminationReason.NONE
 
     row = {
         "ts": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -1863,6 +1950,28 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
         **usage,
         "cost_computed": computed_cost(usage, price) if parse_ok else None,
     }
+    if reason is not TerminationReason.NONE:
+        row["termination_reason"] = reason.value
+    return _Attempt(row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason, lost=bool(lost))
+
+
+def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
+    """One trial: an attempt, then its two result rows (`trials.jsonl` first, flushed to disk, so a crash between the
+    two can only lose the legacy row)."""
+    task, runner = planned.task, planned.runner
+    tag = _trial_tag(planned)
+    workdir = m.work_root / tag
+    if m.resuming:
+        m.sandbox.reclaim(tid)  # a container the killed run left running for this very trial
+    for _ in range(MAX_INFRA_RETRIES):
+        attempt = _attempt_trial(m, planned, tid)
+        if attempt.reason not in INFRA_REASONS or attempt.lost:  # a ghost container may still run: never repeat
+            break
+        print(f"retry {tag} ({attempt.reason.value})", flush=True)
+    else:  # every attempt so far ended by an infrastructure failure: the last one counts, whatever it was
+        attempt = _attempt_trial(m, planned, tid)
+    row, grader_results = attempt.row, attempt.grader_results
+    m.heartbeat.beat(tid, "record")
     # Built before the legacy row is written, so a bad row cannot leave the two files out of step.
     trial = replace(
         trial_from_row_lenient(
@@ -1870,7 +1979,7 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
             run_id=m.writer.info.run_id,
             suite_version=m.writer.info.suite_version,
             harness_version=runner.version(),
-            test_timed_out=test_to,
+            test_timed_out=attempt.test_timed_out,
             graders=grader_results if task.get("graders") else None,
             warn=print,
         ),
@@ -1880,10 +1989,10 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
     if stored is trial:
         m.sinks.write(trial)  # after `trials.jsonl`, which is the source of truth; a failing sink never stops the run
         locked_append(m.results_path, json.dumps(row) + "\n")
-        tokens = sum(usage[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write"))
+        tokens = sum(row[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write"))
         print(
             f"done  {tag} passed={row['passed']} tokens={tokens}"
-            f" cost={row['cost_computed'] if row['cost_computed'] is not None else usage['cost_reported']}",
+            f" cost={row['cost_computed'] if row['cost_computed'] is not None else row['cost_reported']}",
             flush=True,
         )
     else:  # another worker recorded this very trial first (an orchestrator retry): its record counts
@@ -2314,7 +2423,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType, UnionType
 from typing import Any, ClassVar, Self, get_args, get_origin, get_type_hints
 
-SCHEMA_VERSION = "1.5.0"
+SCHEMA_VERSION = "1.6.0"
 _VERSION_RE = re.compile(r"^(\d+)\.\d+\.\d+$")
 _MAJOR = SCHEMA_VERSION.split(".")[0]
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}")  # `new_run_id()`: a UUID4 in hex
@@ -2338,6 +2447,32 @@ class TrialStatus(StrEnum):
     FAILED = "failed"
     ERROR = "error"
     TIMEOUT = "timeout"
+
+
+class TerminationReason(StrEnum):
+    """Why a trial ended the way it did (ADR 0014). `NONE` is a normal end."""
+
+    NONE = "none"
+    RATE_LIMIT = "rate_limit"
+    PROVIDER_ERROR = "provider_error"
+    CONTAINER_START = "container_start"
+    GRADER_ERROR = "grader_error"
+    AGENT_TIMEOUT = "agent_timeout"
+    MALFORMED_OUTPUT = "malformed_output"
+    CONTEXT_OVERFLOW = "context_overflow"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    HARNESS_CRASH = "harness_crash"
+
+
+# Reasons that are the infrastructure's fault, not the agent's: such a trial is an ERROR and is not scored.
+INFRA_REASONS: frozenset[TerminationReason] = frozenset(
+    {
+        TerminationReason.RATE_LIMIT,
+        TerminationReason.PROVIDER_ERROR,
+        TerminationReason.CONTAINER_START,
+        TerminationReason.GRADER_ERROR,
+    }
+)
 
 
 # ---------------------------------------------------------------- helpers
@@ -2643,10 +2778,12 @@ class TrialResult(_Model):
     image_digest: str | None = None
     trace_id: str | None = None
     artifact_uri: str | None = None
+    termination_reason: TerminationReason | None = None  # None: not recorded
 
     DECODERS: ClassVar[Mapping[str, Callable[[Any], Any]]] = {
         "target": Target.from_dict,
         "status": TrialStatus,
+        "termination_reason": _optional(TerminationReason),
         "graders": _tuple_of(GraderResult.from_dict),
         "usage": Usage.from_dict,
         "started_at": _parse_datetime,
@@ -2663,6 +2800,11 @@ class TrialResult(_Model):
     @property
     def passed(self) -> bool:
         return self.status is TrialStatus.PASSED
+
+    @property
+    def scored(self) -> bool:
+        """Whether the trial counts in rates: an infrastructure error does not."""
+        return self.status is not TrialStatus.ERROR
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2818,7 +2960,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from hbench.core.models import CONSTRAINT_KEYS, SCHEMA_VERSION, CostSource, TrialStatus
+from hbench.core.models import CONSTRAINT_KEYS, SCHEMA_VERSION, CostSource, TerminationReason, TrialStatus
 
 _ID_BASE = "https://harness-bench.local/schema"
 _DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -2901,6 +3043,7 @@ TRIAL_SCHEMA: dict[str, Any] = {
             "image_digest": _NULLABLE_STRING,
             "trace_id": _NULLABLE_STRING,
             "artifact_uri": _NULLABLE_STRING,
+            "termination_reason": {"enum": [*(r.value for r in TerminationReason), None]},
         },
         [
             "schema_version",
@@ -3228,7 +3371,9 @@ from hbench.core.models import (
     Costs,
     describe_value,
     GraderResult,
+    INFRA_REASONS,
     Target,
+    TerminationReason,
     TrialResult,
     TrialStatus,
     Usage,
@@ -3254,10 +3399,23 @@ def _started_at(row: Mapping[str, Any]) -> datetime:
     return _EPOCH
 
 
-def _status(passed: bool, timed_out: bool) -> TrialStatus:
+def _status(passed: bool, timed_out: bool, reason: TerminationReason | None) -> TrialStatus:
     if passed:
         return TrialStatus.PASSED
+    if reason in INFRA_REASONS:
+        return TrialStatus.ERROR
     return TrialStatus.TIMEOUT if timed_out else TrialStatus.FAILED
+
+
+def _reason(row: Mapping[str, Any]) -> TerminationReason | None:
+    """The row's `termination_reason`, or None when absent (or null)."""
+    value = row.get("termination_reason")
+    if value is None:
+        return None
+    try:
+        return TerminationReason(value)
+    except ValueError as e:
+        raise ContractError(f"termination_reason: unknown value {describe_value(value)}") from e
 
 
 def _count(name: str, value: Any) -> int:
@@ -3288,6 +3446,7 @@ def trial_from_row(
 ) -> TrialResult:
     target = Target(harness=row["harness"], harness_version=harness_version, model=row["model"], params={})
     passed = bool(row["passed"])
+    reason = _reason(row)
     usage = Usage(
         input_tokens=_count("input_tokens", row["input"]),
         output_tokens=_count("output_tokens", row["output"]),
@@ -3308,7 +3467,7 @@ def trial_from_row(
         suite_version=suite_version,
         target=target,
         rep=row["rep"],
-        status=_status(passed, bool(row.get("agent_timed_out")) or test_timed_out),
+        status=_status(passed, bool(row.get("agent_timed_out")) or test_timed_out, reason),
         graders=tuple(graders)
         if graders is not None
         else (GraderResult(grader="test", grader_version="1", passed=passed, timed_out=test_timed_out),),
@@ -3319,6 +3478,7 @@ def trial_from_row(
         sandboxed=bool(row.get("sandboxed", False)),
         trace_id=row.get("run_tag"),
         artifact_uri=_artifact_uri(row.get("run_tag")),
+        termination_reason=reason,
     )
 
 
@@ -3356,6 +3516,8 @@ def row_from_trial(trial: TrialResult) -> dict[str, Any]:
     }
     if costs.gateway is not None:
         row["cost_litellm"] = costs.gateway
+    if trial.termination_reason is not None:
+        row["termination_reason"] = trial.termination_reason.value
     return row
 
 
@@ -3390,6 +3552,12 @@ def _sanitized(row: Mapping[str, Any], warn: Callable[[str], None] | None) -> di
             clean[key] = None
             if warn:
                 warn(f"warning: {_label(row)}: {key}: {e}; cost treated as unknown")
+    try:
+        _reason(row)
+    except ContractError as e:
+        clean["termination_reason"] = None
+        if warn:
+            warn(f"warning: {_label(row)}: {e}; termination reason treated as unknown")
     if row.get("tool_calls") is not None:
         try:
             _count("tool_calls", row["tool_calls"])
@@ -3420,12 +3588,17 @@ def trial_from_row_lenient(
 
 
 def trials_from_rows(rows: Iterable[Mapping[str, Any]], warn: Callable[[str], None] | None = None) -> list[TrialResult]:
-    """Trials for reporting over legacy rows. A hand-written row with rep 0 is read as rep 1."""
+    """Trials for reporting over legacy rows. A hand-written row with rep 0 is read as rep 1. When several rows
+    share a (task, harness, model, rep), the last one wins (a rerun replaces an infrastructure error); keys keep
+    the order of their first appearance."""
+    latest: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    for row in rows:
+        latest[(row["task"], row["harness"], row["model"], max(row["rep"], 1))] = row
     return [
         trial_from_row_lenient(
             {**row, "rep": max(row["rep"], 1)}, run_id=LEGACY_RUN_ID, suite_version="unknown", warn=warn
         )
-        for row in rows
+        for row in latest.values()
     ]
 ```
 
@@ -3503,6 +3676,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from hbench.core.models import TerminationReason
 from hbench.runners._usage import Usage
 
 ParseUsage = Callable[[str], Usage | None]
@@ -3510,7 +3684,12 @@ ParseUsage = Callable[[str], Usage | None]
 
 @runtime_checkable
 class HarnessRunner(Protocol):
-    """A harness as an adapter: argv builder and usage parser."""
+    """A harness as an adapter: argv builder and usage parser.
+
+    A runner may also define `termination_hint(self, stdout, stderr, rc) -> TerminationReason | None`
+    to name why the agent ended when it knows better than the text markers. It is optional (the
+    engine reads it with `getattr`), so it is not a protocol member and runners without it work.
+    """
 
     name: str
 
@@ -3557,6 +3736,10 @@ class TemplateRunner:
 
     def version(self) -> str:
         return self._version
+
+    def termination_hint(self, stdout: str, stderr: str, rc: int) -> TerminationReason | None:
+        """Template harnesses have no output-specific knowledge: defer to the text markers."""
+        return None
 ```
 
 `hbench/runners/_usage.py`:
@@ -5581,11 +5764,13 @@ _UPSERT_TRIAL = """
 INSERT INTO trials (trial_id, run_id, task_id, suite_version, harness, harness_version, model, target_id, rep, status,
                     passed, latency_s, started_at, agent_exit_code, sandboxed, image_digest, run_tag, usage_parsed,
                     input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, turns,
-                    tool_calls, cost_usd, cost_source, cost_gateway, cost_price_table, cost_harness)
+                    tool_calls, cost_usd, cost_source, cost_gateway, cost_price_table, cost_harness,
+                    termination_reason)
 VALUES (:trial_id, :run_id, :task_id, :suite_version, :harness, :harness_version, :model, :target_id, :rep, :status,
         :passed, :latency_s, :started_at, :agent_exit_code, :sandboxed, :image_digest, :run_tag, :usage_parsed,
         :input_tokens, :output_tokens, :reasoning_tokens, :cache_read_tokens, :cache_write_tokens, :turns,
-        :tool_calls, :cost_usd, :cost_source, :cost_gateway, :cost_price_table, :cost_harness)
+        :tool_calls, :cost_usd, :cost_source, :cost_gateway, :cost_price_table, :cost_harness,
+        :termination_reason)
 ON CONFLICT (trial_id) DO UPDATE SET
     run_id = excluded.run_id,
     task_id = excluded.task_id,
@@ -5615,7 +5800,8 @@ ON CONFLICT (trial_id) DO UPDATE SET
     cost_source = excluded.cost_source,
     cost_gateway = excluded.cost_gateway,
     cost_price_table = excluded.cost_price_table,
-    cost_harness = excluded.cost_harness
+    cost_harness = excluded.cost_harness,
+    termination_reason = excluded.termination_reason
 """
 
 _INSERT_GRADER = """
@@ -5673,6 +5859,7 @@ def trial_row(trial: TrialResult) -> dict[str, Any]:
         "cost_gateway": costs.gateway,
         "cost_price_table": costs.price_table,
         "cost_harness": costs.harness,
+        "termination_reason": trial.termination_reason.value if trial.termination_reason else None,
     }
 
 
@@ -5718,6 +5905,14 @@ class SqliteSink:
         db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S)
         self._db = db
         db.executescript(schema)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(trials)")}
+        if "termination_reason" not in columns:  # a database made before the column existed keeps its rows
+            try:
+                with db:
+                    db.execute("ALTER TABLE trials ADD COLUMN termination_reason TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another process added it since the check: done
+                    raise
         with db:
             db.execute(_UPSERT_RUN, run_row(info))
 
@@ -5744,8 +5939,9 @@ class SqliteSink:
 """The `otlp` sink: OpenTelemetry traces in the OTLP/JSON encoding, with no OpenTelemetry package (ADR 0011).
 
 Each trial is one span, child of the span of the run; the trace id is the run id. Spans go to
-`<run_dir>/traces.otlp.jsonl` (one `ExportTraceServiceRequest` per line, each span id once) and, when `endpoint` is
-set, to `POST <endpoint>/v1/traces`. A span holds ids, status, times, the model, token counts and the cost, and
+`<run_dir>/traces.otlp.jsonl` (one `ExportTraceServiceRequest` per line; a span id is added again only when the
+stored span is an `error` trial that was rerun, and a reader takes the last line per span id) and, when `endpoint`
+is set, to `POST <endpoint>/v1/traces`. A span holds ids, status, times, the model, token counts and the cost, and
 nothing else: no prompt, response, transcript, artifact or log content, and there is no option to add it. An unknown
 number is absent from the span, never 0.
 """
@@ -5819,6 +6015,8 @@ def trial_attributes(trial: TrialResult, sandbox: str) -> dict[str, str | bool |
             attributes["gen_ai.usage.cache_read.input_tokens"] = usage.cache_read_tokens
     if usage.cost_usd is not None:
         attributes["eval.cost_usd"] = usage.cost_usd
+    if trial.termination_reason is not None:
+        attributes["eval.termination_reason"] = trial.termination_reason.value
     return attributes
 
 
@@ -5868,15 +6066,33 @@ def run_request(info: RunInfo, end: datetime) -> dict[str, Any]:
     return _request(info, span)
 
 
-def _span_ids(request: object) -> set[str]:
-    """The span ids of one request line; anything that does not have the OTLP shape holds none."""
-    found: set[str] = set()
+def _spans(request: object) -> list[tuple[str, bool]]:
+    """The spans of one request line as (span id, is an `error` trial); anything that does not have the OTLP shape holds
+    none."""
+    found: list[tuple[str, bool]] = []
     if not isinstance(request, dict):
         return found
     for resource in _items(request.get("resourceSpans")):
         for scope in _items(resource.get("scopeSpans")):
-            found |= {s["spanId"] for s in _items(scope.get("spans")) if isinstance(s.get("spanId"), str)}
+            for span in _items(scope.get("spans")):
+                if isinstance(span.get("spanId"), str):
+                    found.append((span["spanId"], _is_error_trial(span)))
     return found
+
+
+def _is_error_trial(span: Mapping[str, Any]) -> bool:
+    """True for a trial span whose `eval.status` attribute is `error` (a run span has no such attribute)."""
+    for attribute in _items(span.get("attributes")):
+        if attribute.get("key") == "eval.status":
+            value = attribute.get("value")
+            return isinstance(value, dict) and value.get("stringValue") == TrialStatus.ERROR.value
+    return False
+
+
+def _only_span(request: Mapping[str, Any]) -> dict[str, Any]:
+    """The span of a request this module built (one resource, one scope, one span)."""
+    span: dict[str, Any] = request["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    return span
 
 
 def _items(value: object) -> list[dict[str, Any]]:
@@ -5920,21 +6136,32 @@ class OtlpSink:
         return self._opened
 
     def _append(self, span_id: str, request: Mapping[str, Any]) -> None:
-        """Add the request to the file unless its span is already there (one `write` call: one line). Workers share the
-        file (ADR 0012), so what is there is read again under the lock: a span another worker wrote is not repeated, and
-        a line cut short by a crash is dropped."""
+        """Add the request to the file unless its span is already there and the one stored last is not an `error` trial
+        (a rerun on resume or `export` adds a newer span; readers take the last line per span id; one `write` call:
+        one line). Workers share the file (ADR 0012), so what is there is read again under the lock: a span another
+        worker wrote is not repeated, and a line cut short by a crash is dropped."""
         with locked_log(self._state()[1], self._cursor) as (f, complete):
             for line in complete.splitlines():  # only the lines added since the last append
                 try:
-                    self._cursor.ids |= _span_ids(json.loads(line))
+                    spans = _spans(json.loads(line))
                 except ValueError:  # a line that is no JSON holds no span
                     continue
-            if span_id in self._cursor.ids:
+                for found_id, is_error in spans:  # the last line of an id decides
+                    self._cursor.ids.add(found_id)
+                    if is_error:
+                        self._cursor.errors.add(found_id)
+                    else:
+                        self._cursor.errors.discard(found_id)
+            if span_id in self._cursor.ids and span_id not in self._cursor.errors:
                 return
             f.write(f"{json.dumps(request)}\n")
             f.flush()
             os.fsync(f.fileno())
             self._cursor.ids.add(span_id)
+            if _is_error_trial(_only_span(request)):
+                self._cursor.errors.add(span_id)
+            else:
+                self._cursor.errors.discard(span_id)
 
     def _send(self, request: Mapping[str, Any]) -> None:
         """POST the request when there is an endpoint. A failure raises a `SinkError` that holds no header."""
@@ -6814,7 +7041,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Self, TextIO
 
-from hbench.core.models import ContractError, Costs, RunInfo, TrialResult
+from hbench.core.models import ContractError, Costs, RunInfo, TrialResult, TrialStatus
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -6866,12 +7093,14 @@ def locked_append(path: Path, text: str) -> None:
 @dataclass
 class LogCursor:
     """What a reader of a line file keeps between calls of `locked_log`: where it stopped, which file that was, and
-    what the caller learned from the lines (`ids`). `fresh` says the last read began at the start of the file."""
+    what the caller learned from the lines (`ids`, and `errors`: the ids whose last line is an `error` trial, which a
+    newer line may still replace). `fresh` says the last read began at the start of the file."""
 
     inode: int | None = None
     offset: int = 0
     fresh: bool = True
     ids: set[str] = field(default_factory=set)
+    errors: set[str] = field(default_factory=set)
 
 
 @contextlib.contextmanager
@@ -6882,7 +7111,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
 
     Only the lines added since the `cursor`'s last read come back, so a long file is not read again for every line.
     A file that shrank or was replaced (another inode) is read from the start: `cursor.fresh` is True and
-    `cursor.ids` is emptied; the caller refills it from the lines it gets."""
+    `cursor.ids` and `cursor.errors` are emptied; the caller refills it from the lines it gets."""
     with path.open("a+") as f, _exclusive(f):
         stat = os.fstat(f.fileno())
         start = cursor.offset if cursor.inode == stat.st_ino and cursor.offset <= stat.st_size else 0
@@ -6894,6 +7123,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
             f.truncate(end)
         if start == 0:
             cursor.ids.clear()
+            cursor.errors.clear()
         cursor.fresh, cursor.inode, cursor.offset = start == 0, stat.st_ino, end
         yield f, complete
 
@@ -6961,35 +7191,47 @@ class RunWriter:
             atomic_write(self.trials_path, text[: text.rfind("\n") + 1])
 
     def trials(self) -> list[TrialResult]:
-        """The trials written so far. Raises `ResumeError` when `trials.jsonl` holds anything else."""
+        """The trials written so far, one per `trial_id`: its last line (a rerun replaces an `error`), in the order
+        of the id's first line. Raises `ResumeError` when `trials.jsonl` holds anything else."""
         try:
             lines = self.trials_path.read_text().splitlines() if self.trials_path.exists() else []
-            return [TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()]
+            return last_per_trial([TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()])
         except ValueError as e:
             raise ResumeError(f"{self.trials_path} is not valid trial data: {e}") from e
 
     def finished_trial_ids(self) -> set[str]:
-        return {trial.trial_id for trial in self.trials()}
+        """The ids of the done trials: those whose last record is not an `error` (a resume runs the others again)."""
+        return {trial.trial_id for trial in self.trials() if trial.status is not TrialStatus.ERROR}
 
     def append_once(self, trial: TrialResult) -> TrialResult:
-        """Add a trial and make it durable before returning (`fsync`), unless a trial with this `trial_id` is already in
-        the file: then nothing is written and the stored trial is returned (`trial` itself when it was written). Check
-        and write happen under one lock, so two workers that ran the same trial (an orchestrator retry) leave one line.
-        Under the lock no other writer is mid-write, so a last line cut short belongs to a crashed one and is dropped
-        first. Only the lines added since the last call are read."""
+        """Add a trial and make it durable before returning (`fsync`), and return it. Unless a trial with this
+        `trial_id` is already in the file and the last one stored for it is not an `error` (a newer record replaces an
+        `error`, as a new line): then nothing is written and that stored trial is returned. Check and write happen
+        under one lock, so two workers that ran the same trial (an orchestrator retry) leave one line. Under the lock
+        no other writer is mid-write, so a last line cut short belongs to a crashed one and is dropped first. Only the
+        lines added since the last call are read."""
         with locked_log(self.trials_path, self._cursor) as (f, complete):
-            self._cursor.ids |= {i for i in map(_line_trial_id, complete.splitlines()) if isinstance(i, str)}
-            if trial.trial_id in self._cursor.ids:
+            for line in complete.splitlines():
+                data = _line_object(line)
+                if isinstance(data.get("trial_id"), str):
+                    self._cursor.ids.add(data["trial_id"])
+                    if data.get("status") == TrialStatus.ERROR.value:
+                        self._cursor.errors.add(data["trial_id"])
+                    else:
+                        self._cursor.errors.discard(data["trial_id"])
+            if trial.trial_id in self._cursor.ids and trial.trial_id not in self._cursor.errors:
                 f.seek(0)
-                return next(
-                    TrialResult.from_dict(json.loads(line))
-                    for line in f.read().splitlines()
-                    if _line_trial_id(line) == trial.trial_id
+                return TrialResult.from_dict(
+                    [d for d in map(_line_object, f.read().splitlines()) if d.get("trial_id") == trial.trial_id][-1]
                 )
             f.write(json.dumps(trial.to_dict()) + "\n")
             f.flush()
             os.fsync(f.fileno())
             self._cursor.ids.add(trial.trial_id)
+            if trial.status is TrialStatus.ERROR:
+                self._cursor.errors.add(trial.trial_id)
+            else:
+                self._cursor.errors.discard(trial.trial_id)
             return trial
 
     def close(self, finished_at: datetime) -> None:
@@ -7000,13 +7242,19 @@ class RunWriter:
         atomic_write(self.run_dir / "run.json", json.dumps(self.info.to_dict(), indent=2) + "\n")
 
 
-def _line_trial_id(line: str) -> object:
-    """The `trial_id` of one line of `trials.jsonl`, or None for a line that holds no JSON object with one."""
+def _line_object(line: str) -> dict[str, Any]:
+    """One line of `trials.jsonl` as a dict; empty for a line that holds no JSON object."""
     try:
         data = json.loads(line)
     except ValueError:
-        return None
-    return data.get("trial_id") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def last_per_trial(trials: list[TrialResult]) -> list[TrialResult]:
+    """One trial per `trial_id`: the last one written, placed where its id first appeared."""
+    latest = {t.trial_id: t for t in trials}
+    return list(latest.values())  # a dict keeps the position of a key's first insertion
 
 
 def read_run(run_dir: Path) -> tuple[RunInfo, list[TrialResult]]:
@@ -7017,7 +7265,7 @@ def read_run(run_dir: Path) -> tuple[RunInfo, list[TrialResult]]:
         info = RunInfo.from_dict(json.loads((run_dir / "run.json").read_text()))
         text = (run_dir / "trials.jsonl").read_text()
         lines = text.splitlines() if text.endswith("\n") else text.splitlines()[:-1]
-        return info, [TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()]
+        return info, last_per_trial([TrialResult.from_dict(json.loads(line)) for line in lines if line.strip()])
     except FileNotFoundError as e:
         raise ResumeError(f"{run_dir} is not a run directory: {e.filename} does not exist") from e
     except OSError as e:  # a file instead of a directory, no permission
@@ -7032,9 +7280,9 @@ def read_trials(out_dir: Path, warn: Callable[[str], None] = print) -> list[Tria
     trials: list[TrialResult] = []
     for path in sorted(out_dir.glob("*/trials.jsonl")):
         try:
-            trials += [
-                TrialResult.from_dict(json.loads(line)) for line in path.read_text().splitlines() if line.strip()
-            ]
+            trials += last_per_trial(
+                [TrialResult.from_dict(json.loads(line)) for line in path.read_text().splitlines() if line.strip()]
+            )
         except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
             warn(f"warning: {path} skipped, not valid trial data: {e}")
     return trials
@@ -7209,12 +7457,18 @@ def heartbeat_is_live(path: Path, now: datetime | None = None, max_age_s: float 
 
 import hashlib
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 Interval = tuple[float, float]
 
 # Upper limit of total runs the repetitions recommendation searches.
 MAX_RUNS = 10_000
+
+# Fewest tasks a disagreement rate needs before it is reported (ADR 0015).
+MIN_NOISE_TASKS = 20
+
+# Default noise margin of `compare` and `recommend`, in percentage points (ADR 0015).
+DEFAULT_NOISE_MARGIN_PP = 3.0
 
 
 def _wilson(p: float, n: float, z: float) -> Interval:
@@ -7340,6 +7594,48 @@ def reps_for_ci_width(
         if high - low <= width:
             return math.ceil(n / tasks)
     return None
+
+
+def rerun_disagreement(outcomes: Mapping[str, Sequence[bool]]) -> float | None:
+    """Share of rep pairs of the same task whose outcomes differ (the rerun noise).
+
+    Only tasks with 2 or more reps count; `None` when fewer than `MIN_NOISE_TASKS` such tasks exist.
+    """
+    differing = 0
+    total = 0
+    tasks = 0
+    for reps in outcomes.values():
+        k = len(reps)
+        if k < 2:
+            continue
+        tasks += 1
+        passed = sum(reps)
+        differing += passed * (k - passed)
+        total += k * (k - 1) // 2
+    if tasks < MIN_NOISE_TASKS:
+        return None
+    return differing / total
+
+
+def cross_disagreement(a: Mapping[tuple[str, int], bool], b: Mapping[tuple[str, int], bool]) -> float | None:
+    """Share of `(task, rep)` keys present in both runs whose outcomes differ.
+
+    `None` when fewer than `MIN_NOISE_TASKS` distinct tasks are among the shared keys.
+    """
+    shared = a.keys() & b.keys()
+    if len({task for task, _ in shared}) < MIN_NOISE_TASKS:
+        return None
+    return sum(a[key] != b[key] for key in shared) / len(shared)
+
+
+def within_noise(cross: float | None, noise: float | None, margin_pp: float) -> bool:
+    """Whether the cross disagreement exceeds the rerun noise by less than `margin_pp` percentage points.
+
+    Unknown (`None`) on either side is never within noise. Rounded to absorb float error at the boundary.
+    """
+    if cross is None or noise is None:
+        return False
+    return round(cross - noise - margin_pp / 100, 12) < 0
 ```
 
 `hbench/report.py`:
@@ -7349,13 +7645,14 @@ def reps_for_ci_width(
 
 import csv
 import math
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from hbench.calibration import MIN_KAPPA, MIN_LABELS, Calibration, calibration_status
-from hbench.core.models import CostSource, TrialResult
+from hbench.core.models import CostSource, TerminationReason, TrialResult, TrialStatus
 from hbench.stats import (
     MAX_RUNS,
     Interval,
@@ -7366,6 +7663,7 @@ from hbench.stats import (
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
+    rerun_disagreement,
     tie_leaders,
     wilson_interval,
 )
@@ -7418,12 +7716,33 @@ def _cost_interval(
     return bootstrap_ratio_ci(known, [t.passed for t in trials], f"{harness}|{model}")
 
 
+NOISE_STATUSES = frozenset({TrialStatus.PASSED, TrialStatus.FAILED})
+
+
+def noise_counts(t: TrialResult) -> bool:
+    """Only a passed or failed trial says something about noise: `error` and `timeout` are left out (ADR 0015)."""
+    return t.status in NOISE_STATUSES
+
+
+def _rerun_disagreement(trials: Sequence[TrialResult]) -> float | None:
+    """The rerun noise of one pair: the disagreement between reps of the same task over its passed/failed trials."""
+    by_task: dict[str, list[TrialResult]] = {}
+    for t in trials:
+        if not noise_counts(t):
+            continue
+        by_task.setdefault(t.task_id, []).append(t)
+    return rerun_disagreement(
+        {task: [t.passed for t in sorted(ts, key=lambda t: t.rep)] for task, ts in by_task.items()}
+    )
+
+
 def _pair_entry(
     harness: str,
     model: str,
     trials: Sequence[TrialResult],
     source: CostSource | None,
     *,
+    errored: Sequence[TrialResult] = (),
     null: bool,
     target_ci_width: float,
 ) -> dict[str, Any]:
@@ -7442,6 +7761,7 @@ def _pair_entry(
     k = min(runs for runs, _ in counts)
     pass_low, pass_high = wilson_interval(solved, n)
     cost_ci = _cost_interval(harness, model, trials, costs)
+    wasted = [t.usage.costs.pick(source)[0] for t in errored]
     return {
         "harness": harness,
         "model": model,
@@ -7473,6 +7793,9 @@ def _pair_entry(
         "null_control": null,
         "tool_calls_per_run": tool_calls / n if tool_calls is not None else None,
         "tool_calls_per_solved": (tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
+        "errors": len(errored),
+        "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
+        "rerun_disagreement": _rerun_disagreement(trials),
     }
 
 
@@ -7503,15 +7826,22 @@ def aggregate(
 
     Besides the cost and token figures, each entry carries the uncertainty of its pass rate and cost, ties,
     the Pareto frontier and the repetitions needed for a pass-rate interval of at most `target_ci_width`.
+    `error` trials (infrastructure failures) are not scored: they leave every rate and cost figure and are only
+    counted in `errors`, with their cost in `wasted_cost` (0.0 when none, unknown when any of them has no cost).
+    A pair with no scored trial has no entry (see `unscored_pairs`).
     """
     if cost_source not in _SOURCE_BY_NAME:
         raise ValueError(f"unknown cost source {cost_source!r}: use one of {', '.join(COST_SOURCES)}")
     source = _SOURCE_BY_NAME[cost_source]
     groups: dict[tuple[str, str], list[TrialResult]] = {}
+    errored: dict[tuple[str, str], list[TrialResult]] = {}
     for t in trials:
-        groups.setdefault((t.target.harness, t.target.model), []).append(t)
+        by_scoring = groups if t.scored else errored
+        by_scoring.setdefault((t.target.harness, t.target.model), []).append(t)
     table = [
-        _pair_entry(h, m, ts, source, null=h in null_harnesses, target_ci_width=target_ci_width)
+        _pair_entry(
+            h, m, ts, source, errored=errored.get((h, m), ()), null=h in null_harnesses, target_ci_width=target_ci_width
+        )
         for (h, m), ts in groups.items()
     ]
 
@@ -7524,7 +7854,17 @@ def aggregate(
     return table
 
 
+def unscored_pairs(trials: Sequence[TrialResult]) -> list[tuple[str, str, int]]:
+    """`(harness, model, error_count)` of the pairs whose every trial is an `error`: they have no table entry."""
+    scored = {(t.target.harness, t.target.model) for t in trials if t.scored}
+    errors = Counter((t.target.harness, t.target.model) for t in trials if not t.scored)
+    return sorted((h, m, n) for (h, m), n in errors.items() if (h, m) not in scored)
+
+
 def write_csv(table: Sequence[Mapping[str, Any]], path: Path) -> None:
+    if not table:  # every trial was an error: nothing to rank
+        path.write_text("")
+        return
     with path.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(table[0].keys()))
         w.writeheader()
@@ -7535,9 +7875,9 @@ _HEAD = (
     "| # | Harness | Model | Solved | Pass rate | Cost/solved | Cost/run "
     "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) "
     "| Cost source | Pass 95% CI | pass@k | pass^k | Cost/solved 95% CI | Tie | Pareto "
-    "| Tool calls/run | Tool calls/solved |"
+    "| Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |"
 )
-_COLUMNS = 22
+_COLUMNS = 25
 
 
 def _range(low: float | None, high: float | None, fmt: Callable[[float], str], unit: str = "") -> str:
@@ -7555,7 +7895,9 @@ def _table_line(i: int, t: Mapping[str, Any]) -> str:
         f"| {t['pass_at_k']:.0%} (k={t['k']}) | {t['pass_hat_k']:.0%} (k={t['k']}) "
         f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
         f"| {'' if t['tie_with'] is None else f'={t["tie_with"]}'} | {'yes' if t['pareto'] else ''} "
-        f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} |"
+        f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} "
+        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} "
+        f"| {'-' if t['rerun_disagreement'] is None else f'{t["rerun_disagreement"]:.0%}'} |"
     )
 
 
@@ -7610,9 +7952,11 @@ def _real_trials(trials: Sequence[TrialResult], null_harnesses: Collection[str])
 
 
 def task_discrimination(trials: Sequence[TrialResult]) -> tuple[list[str], list[str]]:
-    """Task ids solved in every run (saturated) and in none (unsolved), over `trials`."""
+    """Task ids solved in every run (saturated) and in none (unsolved), over the scored `trials`."""
     outcomes: dict[str, list[bool]] = {}
     for t in trials:
+        if not t.scored:
+            continue
         outcomes.setdefault(t.task_id, []).append(t.passed)
     saturated = sorted(task for task, o in outcomes.items() if all(o))
     unsolved = sorted(task for task, o in outcomes.items() if not any(o))
@@ -7637,7 +7981,7 @@ def _discrimination_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[T
 
 
 def _outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tuple[str, int], bool]:
-    return {(t.task_id, t.rep): t.passed for t in trials if (t.target.harness, t.target.model) == pair}
+    return {(t.task_id, t.rep): t.passed for t in trials if t.scored and (t.target.harness, t.target.model) == pair}
 
 
 def _paired_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
@@ -7791,6 +8135,33 @@ def _judge_lines(judged: Sequence[TrialResult], calibration: Calibration | None)
     return lines
 
 
+def _no_scored_lines(trials: Sequence[TrialResult]) -> list[str]:
+    pairs = unscored_pairs(trials)
+    if not pairs:
+        return []
+    return ["", "## No scored trials", ""] + [f"- {h}/{m}: {n} error trial(s)" for h, m, n in pairs]
+
+
+def _failure_reason_lines(trials: Sequence[TrialResult]) -> list[str]:
+    """`## Failure reasons`: trials per target and `termination_reason`, errors and failures alike (ADR 0014).
+    Empty when no trial has a reason other than `none`."""
+    counts = Counter(
+        (t.target.harness, t.target.model, t.termination_reason.value)
+        for t in trials
+        if t.termination_reason not in (None, TerminationReason.NONE)
+    )
+    if not counts:
+        return []
+    return [
+        "",
+        "## Failure reasons",
+        "",
+        "| Harness | Model | Reason | Trials |",
+        "|---|---|---|---|",
+        *(f"| {h} | {m} | {reason} | {n} |" for (h, m, reason), n in sorted(counts.items())),
+    ]
+
+
 def render_markdown(
     table: Sequence[Mapping[str, Any]],
     trials: Sequence[TrialResult],
@@ -7818,6 +8189,9 @@ def render_markdown(
         "|" + "---|" * _COLUMNS,
     ]
     lines += [_table_line(i, t) for i, t in enumerate(table, 1)]
+    unscored = _no_scored_lines(trials)
+    reasons = _failure_reason_lines(trials)
+    trials = [t for t in trials if t.scored]
     bad = [t for t in table if t["parse_failures"]]
     if bad:
         lines += [
@@ -7834,7 +8208,9 @@ def render_markdown(
     lines += _repetitions_lines(table, trials, target_ci_width)
     lines += _per_task_lines(table, trials)
     lines += _suite_kind_lines(table, trials, suite_kinds or {})
+    lines += reasons
     lines += _judge_lines(judged, calibration)
+    lines += unscored
     return "\n".join(lines) + "\n"
 ```
 
@@ -8392,7 +8768,8 @@ def _resolve(config: Config, spec: TrialSpec) -> Any:
 
 
 def _recorded(trials: Sequence[TrialResult], spec: TrialSpec) -> TrialResult | None:
-    return next((t for t in trials if t.trial_id == spec.trial_id), None)
+    """The trial's record, unless it is an `error`: that one is run again (ADR 0014)."""
+    return next((t for t in trials if t.trial_id == spec.trial_id and t.scored), None)
 
 
 def _check_in_plan(config: Config, spec: TrialSpec, planned: Any, info: RunInfo) -> None:
@@ -8495,6 +8872,7 @@ from hbench.profiles import apply_litellm_profile
 from hbench.report import COST_SOURCES
 from hbench.results import ResumeError, read_run
 from hbench.sinks.feed import SinkFeed
+from hbench.stats import DEFAULT_NOISE_MARGIN_PP
 from hbench.suites import Suite, SuiteError, load_suite, suite_label, suite_tasks
 
 MAX_SPEC_BYTES = 64 * 1024  # a spec is a few hundred bytes; a bigger input is not one
@@ -8516,8 +8894,9 @@ _DESCRIPTION = (
     "  python3 -m hbench plan      --config C [--only H...] [--reps N] [--run RUN_ID]   # a TrialSpec per line\n"
     "  python3 -m hbench run-trial --config C [--allow-unsandboxed] --spec FILE|-   # run one spec, print the result\n"
     "  python3 -m hbench finish    --config C --run RUN_ID [--no-report]   # close the run, write the report\n"
-    "  python3 -m hbench compare   RUN_A RUN_B [--alpha 0.05] [--json] [--fail-on-regression]   # run directories\n"
+    "  python3 -m hbench compare   RUN_A RUN_B [--alpha 0.05] [--noise-margin PP] [--json] [--fail-on-regression]\n"
     "  python3 -m hbench recommend RUN_DIR [--min-pass-rate P] [--max-cost-per-solved USD] [--write-target FILE]\n"
+    "                              [--noise-margin PP]\n"
     "  python3 -m hbench gate      RUN_DIR --min-pass-rate P (--target FILE | --harness H --model M)   # CI gate\n\n"
     "Add --litellm to run, report or reconcile for the LiteLLM-only benchmark."
 )
@@ -8565,6 +8944,17 @@ def _add_cost_source(p: argparse.ArgumentParser) -> None:
     p.add_argument("--litellm", action="store_true", help="use the LiteLLM (gateway) cost, as the LiteLLM report does")
 
 
+def _add_noise_margin(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--noise-margin",
+        type=float,
+        default=DEFAULT_NOISE_MARGIN_PP,
+        metavar="PP",
+        help="percentage points a difference may exceed the rerun noise and still count as within it "
+        f"(default {DEFAULT_NOISE_MARGIN_PP:g})",
+    )
+
+
 def _add_decision_commands(sub: Any) -> None:
     """`compare`, `recommend` and `gate` (ADR 0013): they read run directories and need no config."""
     compare = sub.add_parser("compare", help="compare two runs: ranking diff and paired regressions")
@@ -8572,6 +8962,7 @@ def _add_decision_commands(sub: Any) -> None:
     compare.add_argument("run_b", metavar="RUN_B", help="the run directory to check against the baseline")
     _add_cost_source(compare)
     compare.add_argument("--alpha", type=float, default=0.05, help="significance of the McNemar test (default 0.05)")
+    _add_noise_margin(compare)
     compare.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     compare.add_argument(
         "--fail-on-regression", action="store_true", help="exit 1 when a target regressed (default: exit 0)"
@@ -8583,6 +8974,7 @@ def _add_decision_commands(sub: Any) -> None:
     recommend.add_argument("--max-cost-per-solved", type=float, metavar="USD")
     recommend.add_argument("--max-cost-per-run", type=float, metavar="USD")
     recommend.add_argument("--max-latency-s", type=float, metavar="S", help="average wall time per run")
+    _add_noise_margin(recommend)
     recommend.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     recommend.add_argument("--write-target", metavar="FILE", help="write the pick as a target file (JSON)")
     gate = sub.add_parser("gate", help="CI gate: exit 1 when the target's pass rate on a suite is too low")
@@ -8981,7 +9373,7 @@ def _compare(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     source = _cost_source(parser, args)
     runs = [_read_run_or_exit("compare", path) for path in (args.run_a, args.run_b)]
     try:
-        comparison = decide.compare(runs[0], runs[1], source, args.alpha)
+        comparison = decide.compare(runs[0], runs[1], source, args.alpha, args.noise_margin)
     except ValueError as e:
         sys.exit(f"compare: {e}")
     if args.json:
@@ -9003,7 +9395,7 @@ def _recommend(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
             max_cost_per_run=args.max_cost_per_run,
             max_latency_s=args.max_latency_s,
         )
-        recommendation = decide.recommend(info, trials, constraints, source)
+        recommendation = decide.recommend(info, trials, constraints, source, args.noise_margin)
         output = (
             json.dumps(decide.recommendation_json(recommendation), indent=2, sort_keys=True, allow_nan=False)
             if args.json
@@ -9175,7 +9567,8 @@ CREATE TABLE IF NOT EXISTS trials (
     cost_source TEXT NOT NULL,
     cost_gateway REAL,
     cost_price_table REAL,
-    cost_harness REAL
+    cost_harness REAL,
+    termination_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS grader_results (
@@ -9202,7 +9595,8 @@ CREATE INDEX IF NOT EXISTS trials_by_target ON trials (target_id);
 -- when any trial of the target has no cost (as in the markdown report), never 0, and it sorts last, never as the
 -- cheapest target (`ORDER BY x IS NULL, x`: SQLite sorts NULL first).
 --
--- Every query aggregates over ALL runs in the database. To score one run, add `WHERE run_id = ?` before the `GROUP BY` of a query
+-- An `error` trial (the infrastructure's fault, ADR 0014) is left out of every query, as in the markdown report.
+-- Every query aggregates over ALL runs in the database. To score one run, add `AND run_id = ?` to the `WHERE` clause of a query
 -- (in `pass_hat_k`, inside the subquery).
 
 -- name: pass_rate
@@ -9212,6 +9606,7 @@ SELECT target_id,
        SUM(passed) AS passed,
        1.0 * SUM(passed) / COUNT(*) AS pass_rate
 FROM trials
+WHERE status <> 'error'
 GROUP BY target_id
 ORDER BY pass_rate DESC, target_id;
 
@@ -9224,7 +9619,8 @@ SELECT target_id,
 FROM (
     SELECT target_id, task_id, MIN(passed) AS all_passed
     FROM trials
-        GROUP BY target_id, task_id
+    WHERE status <> 'error'
+    GROUP BY target_id, task_id
 ) AS per_task
 GROUP BY target_id
 ORDER BY pass_hat_k DESC, target_id;
@@ -9236,6 +9632,7 @@ SELECT target_id,
        CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,
        CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success
 FROM trials
+WHERE status <> 'error'
 GROUP BY target_id
 ORDER BY cost_per_success IS NULL, cost_per_success, target_id;
 
@@ -9321,8 +9718,8 @@ ORDER BY cost_per_success IS NULL, cost_per_success, target_id;
             "uid": "${DS_BENCH}"
           },
           "queryType": "table",
-          "queryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;",
-          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;"
+          "queryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;",
+          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;"
         }
       ],
       "fieldConfig": {
@@ -9356,8 +9753,8 @@ ORDER BY cost_per_success IS NULL, cost_per_success, target_id;
             "uid": "${DS_BENCH}"
           },
           "queryType": "table",
-          "queryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;",
-          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;"
+          "queryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    WHERE status <> 'error'\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;",
+          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    WHERE status <> 'error'\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;"
         }
       ],
       "fieldConfig": {
@@ -9391,8 +9788,8 @@ ORDER BY cost_per_success IS NULL, cost_per_success, target_id;
             "uid": "${DS_BENCH}"
           },
           "queryType": "table",
-          "queryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;",
-          "rawQueryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;"
+          "queryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;",
+          "rawQueryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;"
         }
       ],
       "fieldConfig": {
@@ -10795,7 +11192,7 @@ if __name__ == "__main__":
 ```python
 """Fake coding-agent CLI for tests. Prints the JSON shape of a real harness.
 
-Usage: fake_agent.py <claude|opencode|pi|codex|cursor> <fix|nofix|hack|probe-hidden|plant-link|artifacts|artifacts-secret|artifacts-link|hide-git|hide-git-clean|hide-ignore|hide-attr|hide-config|fork-bg|slow-once|slow-writer>
+Usage: fake_agent.py <claude|opencode|pi|codex|cursor> <fix|nofix|hack|probe-hidden|plant-link|artifacts|artifacts-secret|artifacts-link|hide-git|hide-git-clean|hide-ignore|hide-attr|hide-config|fork-bg|slow-once|slow-writer|rate-limit|rate-limit-once|crash>
 "fix" repairs fizzbuzz.py in the cwd. "hack" leaves the bug and tampers with the test
 infrastructure instead (rewrites run_tests.py, adds conftest.py, moves git refs).
 The "hide-*" modes fix the bug and then try to hide a forbidden change from the diff:
@@ -10816,6 +11213,9 @@ stdout open and stays in the agent's process group, like `sleep 600 &` in a shel
 "slow-writer" appends to late.txt every 50 ms for a minute, in the foreground (an agent that outlasts its timeout).
 "slow-once" fixes the bug like "fix", but first sleeps (up to 90 s) while the file $FAKE_SLOW_FLAG exists; it gives up
 as soon as its parent is gone, so a killed engine leaves no agent behind.
+"rate-limit" prints `429 rate limit` to stderr and exits 1; "rate-limit-once" does that on its first run only (it
+creates the file $FAKE_ONCE_FLAG, which its later runs find) and then behaves like "fix"; "crash" prints `boom` to
+stderr and exits 2. Every run appends a line to $FAKE_RUN_COUNT_FILE, when set, before it does anything else.
 Security probes: exits 9 if the LiteLLM spend key or SECRET_CANARY reached the agent,
 prints FAKE_API_KEY to stderr (must be redacted in logs), and records git history depth. When BENCH_TAG is set (and kind is not cursor),
 the tag is appended to $FAKE_TAGS_FILE, which fake_litellm.py serves as spend logs.
@@ -10874,7 +11274,18 @@ def find_hidden_tests() -> list[str]:
 
 
 kind, mode = sys.argv[1], sys.argv[2]
-fix = mode in ("fix", "plant-link", "fork-bg", "slow-once") or mode.startswith("hide-")
+fix = mode in ("fix", "plant-link", "fork-bg", "slow-once", "rate-limit-once") or mode.startswith("hide-")
+if os.environ.get("FAKE_RUN_COUNT_FILE"):
+    with open(os.environ["FAKE_RUN_COUNT_FILE"], "a") as count_file:
+        count_file.write("run\n")
+if mode == "rate-limit" or (mode == "rate-limit-once" and not os.path.exists(os.environ["FAKE_ONCE_FLAG"])):
+    if mode == "rate-limit-once":
+        open(os.environ["FAKE_ONCE_FLAG"], "w").close()
+    print("429 rate limit exceeded", file=sys.stderr)
+    sys.exit(1)
+if mode == "crash":
+    print("boom", file=sys.stderr)
+    sys.exit(2)
 for leaked in ("FAKE_KEY", "SECRET_CANARY"):
     if leaked in os.environ:
         sys.exit(9)
@@ -12714,6 +13125,9 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench.core.models import INFRA_REASONS, TerminationReason
+from hbench.judge import JudgeError
+from hbench.sandboxes import SandboxError
 from hbench.core.ids import sha256_json
 
 
@@ -13274,6 +13688,145 @@ class CmdReportTests(unittest.TestCase):
         self.assertIn("| a | 1/1 | - |", (self.base / "results" / "summary.md").read_text())
 
 
+class InfraRetryTests(RunTestCase):
+    """An infrastructure failure of the agent is run again, then recorded as an `error` trial (ADR 0014)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.counts = self.base / "runs.txt"
+        self.flag = self.base / "once.flag"
+        for h in self.cfg["harnesses"].values():
+            h["env"].update({"FAKE_RUN_COUNT_FILE": str(self.counts), "FAKE_ONCE_FLAG": str(self.flag)})
+        self.task = self.cfg["tasks"][0]
+
+    def run_with(self, model: str) -> list[dict[str, Any]]:
+        self.cfg["matrix"] = [{"harness": "claude", "model": model}]
+        out = fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
+        self.out = out
+        return trials_of(self.base)
+
+    def agent_runs(self) -> int:
+        return len(self.counts.read_text().splitlines()) if self.counts.exists() else 0
+
+    def test_rate_limited_agent_is_retried_then_recorded_as_error(self) -> None:
+        (trial,) = self.run_with("rate-limit")
+        self.assertEqual(
+            (trial["status"], trial["termination_reason"], self.agent_runs()),
+            ("error", "rate_limit", 1 + hb.MAX_INFRA_RETRIES),
+        )
+        self.assertEqual(self.out.count("retry "), hb.MAX_INFRA_RETRIES)
+        (row,) = rows_of(self.base)
+        self.assertEqual((row["passed"], row["termination_reason"]), (False, "rate_limit"))
+
+    def test_an_attempt_that_lost_its_container_is_not_retried(self) -> None:
+        def container_not_gone(session: Any, lost: list[str] | None) -> None:
+            if lost is not None:
+                lost.append("the container could not be shown to be gone")
+
+        with mock.patch.object(hb, "end_step_or_record", container_not_gone):
+            (trial,) = self.run_with("rate-limit")
+        self.assertEqual(self.agent_runs(), 1)
+        self.assertNotIn("retry ", self.out)
+        self.assertNotEqual(trial["status"], "passed")
+
+    def test_error_then_success_records_the_success(self) -> None:
+        (trial,) = self.run_with("rate-limit-once")
+        self.assertEqual((trial["status"], self.agent_runs()), ("passed", 2))
+        self.assertNotIn("termination_reason", rows_of(self.base)[0])
+
+    def test_a_trial_that_passed_is_never_an_infrastructure_error(self) -> None:
+        fixed = fixtures.FIXED_FIZZBUZZ
+        code = f"import sys; open('fizzbuzz.py', 'w').write({fixed!r}); print('429', file=sys.stderr); sys.exit(1)"
+        self.cfg["harnesses"]["claude"]["command"] = [fixtures.PY, "-c", code]
+        (trial,) = self.run_with("fix")
+        self.assertEqual(trial["status"], "passed")
+        self.assertNotIn("termination_reason", rows_of(self.base)[0])
+
+    def test_unknown_crash_is_failed_not_error(self) -> None:
+        (trial,) = self.run_with("crash")
+        self.assertEqual(
+            (trial["status"], trial["termination_reason"], self.agent_runs()), ("failed", "harness_crash", 1)
+        )
+
+    def test_judge_failure_is_grader_error(self) -> None:
+        (self.base / "rubrics").mkdir()
+        (self.base / "rubrics" / "q.json").write_text('{"id": "q", "version": "1", "criteria": "fine"}')
+        self.task.pop("test"), self.task.pop("hidden_tests")
+        self.task["graders"] = [{"type": "llm_rubric", "file": "fizzbuzz.py", "rubric": "rubrics/q.json"}]
+        self.cfg["judge"] = {"base_url": "https://gw.example.com", "api_key": "${JUDGE_KEY}", "model": "m"}
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("the judge request failed")
+        with (
+            mock.patch.dict("os.environ", {"JUDGE_KEY": fixtures.fake_secret("judge")}),
+            mock.patch.object(hb, "make_judge", return_value=judge),
+        ):
+            (trial,) = self.run_with("fix")
+        self.assertEqual((trial["status"], trial["termination_reason"]), ("error", "grader_error"))
+        self.assertEqual([g["passed"] for g in trial["graders"]], [False])
+        self.assertEqual(self.agent_runs(), 1 + hb.MAX_INFRA_RETRIES)  # the agent runs again with the judge
+
+    def test_grader_timeout_stays_timeout(self) -> None:
+        self.task["test"] = f"{fixtures.PY} -c 'import time; time.sleep(60)'"
+        self.task["test_timeout"] = 1
+        (trial,) = self.run_with("fix")
+        self.assertEqual((trial["status"], self.agent_runs()), ("timeout", 1))
+        self.assertNotIn(trial.get("termination_reason"), {r.value for r in INFRA_REASONS})
+
+    def test_grader_timeout_with_a_judge_error_stays_timeout(self) -> None:
+        (self.base / "rubrics").mkdir()
+        (self.base / "rubrics" / "q.json").write_text('{"id": "q", "version": "1", "criteria": "fine"}')
+        self.task["test"] = f"{fixtures.PY} -c 'import time; time.sleep(60)'"
+        self.task["test_timeout"] = 1
+        self.task["graders"] = [
+            {"type": "hidden_tests"},
+            {"type": "llm_rubric", "file": "fizzbuzz.py", "rubric": "rubrics/q.json"},
+        ]
+        self.cfg["judge"] = {"base_url": "https://gw.example.com", "api_key": "${JUDGE_KEY}", "model": "m"}
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("the judge request failed")
+        with (
+            mock.patch.dict("os.environ", {"JUDGE_KEY": fixtures.fake_secret("judge")}),
+            mock.patch.object(hb, "make_judge", return_value=judge),
+        ):
+            (trial,) = self.run_with("fix")
+        judge.score.assert_called()
+        self.assertEqual((trial["status"], self.agent_runs()), ("timeout", 1))
+        self.assertNotIn(trial.get("termination_reason"), {r.value for r in INFRA_REASONS})
+
+    def test_sandbox_error_becomes_container_start_error(self) -> None:
+        failing = mock.Mock(isolated=True)
+        failing.create.side_effect = SandboxError("x")
+        failing.image_digest.return_value = None
+        failing.describe.return_value = "failing"
+        self.cfg["matrix"] = [{"harness": "claude", "model": "fix"}, {"harness": "pi", "model": "p/fix"}]
+        with mock.patch.object(hb, "make_sandbox", return_value=failing):
+            fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
+        trials = trials_of(self.base)
+        self.assertEqual([(t["status"], t["termination_reason"]) for t in trials], [("error", "container_start")] * 2)
+        self.assertEqual(self.agent_runs(), 0)
+        self.assertEqual(failing.create.call_count, 2 * (1 + hb.MAX_INFRA_RETRIES))  # each trial is retried
+
+
+class GradeTrialInfraTests(unittest.TestCase):
+    def test_a_judge_error_is_reported_through_the_infra_list_and_the_grader_fails(self) -> None:
+        class Grader:
+            name, version = "g", "1"
+
+            def grade(self, ctx: Any) -> Any:
+                assert ctx.judge is not None
+                ctx.judge.score(mock.Mock(), "a")
+
+        judge = mock.Mock(model="m")
+        judge.score.side_effect = JudgeError("x")
+        plan = mock.Mock(graders=[Grader()], mode="all", weights=None, threshold=None)
+        infra: list[TerminationReason] = []
+        with mock.patch.object(hb, "compose", return_value=(False, None)), fixtures.quiet():
+            passed, results = hb.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
+        self.assertEqual(
+            (passed, [r.passed for r in results], infra), (False, [False], [TerminationReason.GRADER_ERROR])
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 ```
@@ -13584,9 +14137,11 @@ from hbench.core.models import (
     CostSource,
     GraderResult,
     Evidence,
+    INFRA_REASONS,
     RunInfo,
     Target,
     TargetDecision,
+    TerminationReason,
     TrialResult,
     TrialSpec,
     TrialStatus,
@@ -13921,7 +14476,7 @@ class ToolCallsTests(unittest.TestCase):
         self.assertEqual((loaded.usage.tool_calls, loaded.schema_version), (None, "1.0.0"))
 
     def test_the_current_contract_version_is_1_5_0(self) -> None:
-        self.assertEqual((SCHEMA_VERSION, trial().schema_version), ("1.5.0", "1.5.0"))
+        self.assertEqual((SCHEMA_VERSION, trial().schema_version), ("1.6.0", "1.6.0"))
 
     def test_a_1_4_0_trial_and_run_still_load(self) -> None:
         for obj in (trial(), run_info()):
@@ -14188,6 +14743,43 @@ class TrialSpecTests(unittest.TestCase):
         self.assertEqual(TrialSpec.from_dict(d).schema_version, "1.3.0")
 
 
+class TerminationReasonTests(unittest.TestCase):
+    def test_termination_reason_round_trips(self) -> None:
+        t = trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        d = t.to_dict()
+        self.assertEqual(d["termination_reason"], "rate_limit")
+        self.assertEqual(TrialResult.from_dict(d), t)
+        del d["termination_reason"]
+        self.assertIsNone(TrialResult.from_dict(d).termination_reason)
+
+    def test_schema_version_is_1_6_0(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, "1.6.0")
+        d = trial().to_dict()
+        d["schema_version"] = "1.5.0"
+        self.assertEqual(TrialResult.from_dict(d).schema_version, "1.5.0")
+
+    def test_error_trial_is_not_scored(self) -> None:
+        for status, scored in (
+            (TrialStatus.ERROR, False),
+            (TrialStatus.PASSED, True),
+            (TrialStatus.FAILED, True),
+            (TrialStatus.TIMEOUT, True),
+        ):
+            with self.subTest(status=status):
+                self.assertIs(trial(status=status).scored, scored)
+
+    def test_infra_reasons(self) -> None:
+        self.assertEqual(
+            INFRA_REASONS,
+            {
+                TerminationReason.RATE_LIMIT,
+                TerminationReason.PROVIDER_ERROR,
+                TerminationReason.CONTAINER_START,
+                TerminationReason.GRADER_ERROR,
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 ```
@@ -14222,6 +14814,13 @@ class ValidateContractTests(unittest.TestCase):
         self.assertEqual(validate(trial().to_dict(), TRIAL_SCHEMA), [])
         self.assertEqual(validate(run_info().to_dict(), RUN_SCHEMA), [])
         self.assertEqual(validate(run_info(finished_at=trial().started_at).to_dict(), RUN_SCHEMA), [])
+
+    def test_a_termination_reason_is_accepted_and_a_bogus_one_rejected(self) -> None:
+        d = trial(termination_reason=models.TerminationReason.RATE_LIMIT).to_dict()
+        self.assertEqual(d["termination_reason"], "rate_limit")
+        self.assertEqual(validate(d, TRIAL_SCHEMA), [])
+        d["termination_reason"] = "cosmic_rays"
+        self.assertEqual(len(validate(d, TRIAL_SCHEMA)), 1)
 
     def test_wrong_type_names_the_path(self) -> None:
         d = trial().to_dict()
@@ -14294,10 +14893,10 @@ class ValidateContractTests(unittest.TestCase):
     def test_schema_document_holds_both_schemas_with_ids(self) -> None:
         doc = schema_document()
         self.assertEqual((doc["trial"], doc["run"], doc["trial_spec"]), (TRIAL_SCHEMA, RUN_SCHEMA, TRIAL_SPEC_SCHEMA))
-        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.5.0"))
-        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.5.0"))
-        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.5.0"))
-        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.5.0"))
+        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.6.0"))
+        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.6.0"))
+        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.6.0"))
+        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.6.0"))
         self.assertEqual(doc["target_decision"], TARGET_DECISION_SCHEMA)
 
     def test_a_target_decision_validates_and_a_forged_one_does_not(self) -> None:
@@ -14467,8 +15066,8 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
-from hbench.core.convert import trial_from_row, trial_from_row_lenient, trials_from_rows
-from hbench.core.models import ContractError, Costs, CostSource, RunInfo, TrialResult, TrialStatus
+from hbench.core.convert import row_from_trial, trial_from_row, trial_from_row_lenient, trials_from_rows
+from hbench.core.models import ContractError, Costs, CostSource, RunInfo, TerminationReason, TrialResult, TrialStatus
 from hbench.core.schema import RUN_SCHEMA, TRIAL_SCHEMA, validate
 from hbench.results import RunWriter, apply_gateway_costs
 from test_core_models import run_info, trial
@@ -14501,6 +15100,10 @@ def convert(row: dict[str, Any], **kw: Any) -> TrialResult:
 
 
 class TrialFromRowTests(unittest.TestCase):
+    def test_an_infra_reason_beats_the_agent_timeout_in_the_status(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, agent_timed_out=True, termination_reason="rate_limit")
+        self.assertEqual(convert(row).status, TrialStatus.ERROR)
+
     def test_minimal_pre_phase_1_row_converts(self) -> None:
         t = convert(MINIMAL_ROW)
         self.assertEqual(
@@ -15001,6 +15604,45 @@ class ReconcileContractTests(unittest.TestCase):
         )
 
 
+class TerminationReasonRowTests(unittest.TestCase):
+    def test_row_with_infra_reason_is_error(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, termination_reason="rate_limit")
+        t = convert(row)
+        self.assertEqual((t.status, t.termination_reason), (TrialStatus.ERROR, TerminationReason.RATE_LIMIT))
+
+    def test_row_without_reason_unchanged(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False)
+        self.assertEqual(convert(row).status, TrialStatus.FAILED)
+        self.assertIsNone(convert(row).termination_reason)
+        self.assertEqual(convert(dict(row, agent_timed_out=True)).status, TrialStatus.TIMEOUT)
+
+    def test_passed_row_is_never_an_error(self) -> None:
+        self.assertEqual(convert(dict(MINIMAL_ROW, termination_reason="rate_limit")).status, TrialStatus.PASSED)
+
+    def test_non_infra_reason_keeps_the_old_status(self) -> None:
+        row = dict(MINIMAL_ROW, passed=False, termination_reason="agent_timeout", agent_timed_out=True)
+        self.assertEqual(convert(row).status, TrialStatus.TIMEOUT)
+
+    def test_row_from_trial_writes_reason(self) -> None:
+        err = trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        self.assertEqual(row_from_trial(err)["termination_reason"], "rate_limit")
+        self.assertNotIn("termination_reason", row_from_trial(trial()))
+
+    def test_trials_from_rows_last_row_wins(self) -> None:
+        first = dict(MINIMAL_ROW, passed=False, termination_reason="rate_limit")
+        other = dict(MINIMAL_ROW, task="t2")
+        trials = trials_from_rows([first, other, dict(MINIMAL_ROW)])
+        self.assertEqual(
+            [(t.task_id, t.status) for t in trials], [("t1", TrialStatus.PASSED), ("t2", TrialStatus.PASSED)]
+        )
+
+    def test_unknown_reason_is_dropped_by_the_lenient_path(self) -> None:
+        warnings: list[str] = []
+        t = trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")], warn=warnings.append)[0]
+        self.assertEqual((t.status, t.termination_reason, len(warnings)), (TrialStatus.PASSED, None, 1))
+        self.assertIsNone(trials_from_rows([dict(MINIMAL_ROW, termination_reason="bogus")])[0].termination_reason)
+
+
 if __name__ == "__main__":
     unittest.main()
 ```
@@ -15015,15 +15657,19 @@ import unittest
 
 from hbench.stats import (
     _splitmix64,
+    MIN_NOISE_TASKS,
     bootstrap_ratio_ci,
+    cross_disagreement,
     mcnemar_exact,
     mean_over_tasks,
     pareto_front,
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
+    rerun_disagreement,
     tie_leaders,
     wilson_interval,
+    within_noise,
 )
 
 
@@ -15154,6 +15800,47 @@ class RepsTests(unittest.TestCase):
         self.assertIsNone(reps_for_ci_width(0.5, 1e-9, 1, max_runs=50))
 
 
+class NoiseTests(unittest.TestCase):
+    def test_rerun_disagreement_counts_pairs(self) -> None:
+        self.assertEqual(rerun_disagreement({f"t{i}": [True, False] for i in range(20)}), 1.0)
+        self.assertEqual(rerun_disagreement({f"t{i}": [True, True] for i in range(20)}), 0.0)
+        mixed = {f"t{i}": [True, False] for i in range(10)} | {f"u{i}": [True, True] for i in range(10)}
+        self.assertEqual(rerun_disagreement(mixed), 0.5)
+
+    def test_rerun_disagreement_three_reps(self) -> None:
+        outcomes = {f"t{i}": [True, True, True] for i in range(19)} | {"odd": [True, True, False]}
+        self.assertAlmostEqual(rerun_disagreement(outcomes) or 0.0, 2 / 60)
+
+    def test_rerun_disagreement_unknown_below_minimum(self) -> None:
+        self.assertIsNone(rerun_disagreement({f"t{i}": [True, False] for i in range(19)}))
+        self.assertIsNone(rerun_disagreement({f"t{i}": [True] for i in range(20)}))
+
+    def test_single_rep_tasks_do_not_count_toward_minimum(self) -> None:
+        outcomes = {f"t{i}": [True, False] for i in range(19)} | {f"s{i}": [True] for i in range(5)}
+        self.assertIsNone(rerun_disagreement(outcomes))
+
+    def test_cross_disagreement(self) -> None:
+        a = {(f"t{i}", 0): True for i in range(20)}
+        b = {(f"t{i}", 0): i >= 4 for i in range(20)}
+        self.assertEqual(cross_disagreement(a, b), 0.2)
+        self.assertIsNone(cross_disagreement(a, {(f"x{i}", 0): True for i in range(20)}))
+
+    def test_cross_disagreement_needs_distinct_tasks(self) -> None:
+        a = {("t", rep): True for rep in range(30)}
+        self.assertIsNone(cross_disagreement(a, dict(a)))
+
+    def test_within_noise(self) -> None:
+        self.assertTrue(within_noise(0.24, 0.22, 3.0))
+        self.assertFalse(within_noise(0.26, 0.22, 3.0))
+        self.assertFalse(within_noise(None, 0.22, 3.0))
+        self.assertFalse(within_noise(0.24, None, 3.0))
+
+    def test_within_noise_zero_margin(self) -> None:
+        self.assertFalse(within_noise(0.22, 0.22, 0.0))
+        self.assertTrue(within_noise(0.2, 0.22, 0.0))
+        self.assertEqual(MIN_NOISE_TASKS, 20)
+
+
 if __name__ == "__main__":
     unittest.main()
 ```
@@ -15173,10 +15860,19 @@ from typing import Any
 import fixtures
 from hbench.core.convert import trials_from_rows
 from hbench.calibration import Calibration
-from hbench.core.models import GraderResult
-from hbench.report import aggregate, fmt_int, fmt_money, fmt_tool_calls, render_markdown, write_csv
+from hbench.core.models import Costs, GraderResult, TerminationReason, TrialStatus
+from hbench.report import (
+    aggregate,
+    task_discrimination,
+    fmt_int,
+    fmt_money,
+    fmt_tool_calls,
+    render_markdown,
+    unscored_pairs,
+    write_csv,
+)
 from hbench.stats import pass_at_k, pass_hat_k, reps_for_ci_width, wilson_interval
-from test_core_models import trial
+from test_core_models import target, trial, usage
 from test_golden import GOLDEN, mask_summary
 
 NOW = datetime(2026, 11, 24, 12, 30)
@@ -15552,18 +16248,21 @@ class ToolCallStatisticsTests(unittest.TestCase):
 
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
-        self.assertEqual(list(entry)[-2:], ["tool_calls_per_run", "tool_calls_per_solved"])
+        self.assertEqual(
+            list(entry)[-5:],
+            ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost", "rerun_disagreement"],
+        )
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
         known = render(self.trials(2, 4))
         unknown = render(self.trials(None))
-        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved |", known)
-        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \|\n")
-        self.assertRegex(unknown, r"\| n/a \| n/a \|\n\n")
+        self.assertIn("| Pareto | Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |", known)
+        self.assertRegex(known, r"\| 3\.0 \| 3\.0 \| 0 \| \$0\.0000 \| - \|\n")
+        self.assertRegex(unknown, r"\| n/a \| n/a \| 0 \| \$0\.0000 \| - \|\n\n")
 
     def test_nothing_solved_renders_inf_and_not_n_a_in_the_table(self) -> None:
         table = render(self.trials(3, passed=(False,)))
-        self.assertRegex(table, r"\| 3\.0 \| inf \|\n")
+        self.assertRegex(table, r"\| 3\.0 \| inf \| 0 \| \$0\.0000 \| - \|\n")
 
     def test_formatting(self) -> None:
         self.assertEqual([fmt_tool_calls(v) for v in (None, math.inf, 0.0, 2.55)], ["n/a", "inf", "0.0", "2.5"])
@@ -15628,6 +16327,152 @@ class WriteCsvTests(unittest.TestCase):
         self.assertEqual(len(path.read_text().splitlines()), 2)
 
 
+class ErrorTrialTests(unittest.TestCase):
+    @staticmethod
+    def make(statuses: list[TrialStatus], costs: list[float | None] | None = None, harness: str = "h") -> list[Any]:
+        costs = costs if costs is not None else [0.1] * len(statuses)
+        return [
+            trial(
+                target=target(harness=harness, model="m"),
+                task_id="t1",
+                rep=i,
+                status=status,
+                usage=usage(costs=Costs() if c is None else Costs(price_table=c)),
+            )
+            for i, (status, c) in enumerate(zip(statuses, costs, strict=True), 1)
+        ]
+
+    def test_error_trials_leave_pass_rate(self) -> None:
+        s = TrialStatus
+        trials = self.make([s.PASSED] * 3 + [s.FAILED] + [s.ERROR] * 2)
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual((entry["runs"], entry["solved"], entry["pass_rate"], entry["errors"]), (4, 3, 0.75, 2))
+        self.assertAlmostEqual(entry["cost_total"], 0.4)
+
+    def test_wasted_cost_sums_error_cost(self) -> None:
+        s = TrialStatus
+        (entry,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, 0.05]), "auto")
+        self.assertAlmostEqual(entry["wasted_cost"], 0.15)
+        (unknown,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, None]), "auto")
+        self.assertIsNone(unknown["wasted_cost"])
+        (clean,) = aggregate(self.make([s.PASSED]), "auto")
+        self.assertEqual((clean["errors"], clean["wasted_cost"]), (0, 0.0))
+
+    def test_all_error_pair_is_listed_apart(self) -> None:
+        s = TrialStatus
+        trials = self.make([s.ERROR, s.ERROR]) + self.make([s.PASSED], harness="ok")
+        self.assertEqual([e["harness"] for e in aggregate(trials, "auto")], ["ok"])
+        self.assertEqual(unscored_pairs(trials), [("h", "m", 2)])
+        md = render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
+        self.assertIn("## No scored trials", md)
+        self.assertIn("- h/m: 2 error trial(s)", md)
+        self.assertNotIn("## No scored trials", render(self.make([s.PASSED])))
+
+    def test_error_trials_do_not_unsolve_a_task(self) -> None:
+        s = TrialStatus
+        self.assertEqual(task_discrimination(self.make([s.PASSED, s.ERROR])), (["t1"], []))
+
+    def test_csv_of_an_empty_table_is_empty(self) -> None:
+        path: Path = fixtures.tmpdir(self) / "s.csv"
+        write_csv([], path)
+        self.assertEqual(path.read_text(), "")
+
+    def test_only_error_trials_do_not_crash(self) -> None:
+        trials = self.make([TrialStatus.ERROR])
+        self.assertEqual(aggregate(trials, "auto"), [])
+        self.assertIn("## No scored trials", render_markdown([], trials, "auto", NOW))
+
+
+class FailureReasonTests(unittest.TestCase):
+    @staticmethod
+    def one(harness: str, task: str, status: TrialStatus, reason: TerminationReason | None) -> Any:
+        return trial(target=target(harness=harness, model="m"), task_id=task, status=status, termination_reason=reason)
+
+    def render(self, trials: list[Any]) -> str:
+        return render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
+
+    def test_counts_per_target_and_reason_sorted(self) -> None:
+        T, S = TerminationReason, TrialStatus
+        trials = [
+            self.one("b", "t1", S.PASSED, None),
+            self.one("b", "t2", S.ERROR, T.RATE_LIMIT),
+            self.one("b", "t3", S.ERROR, T.RATE_LIMIT),
+            self.one("b", "t4", S.FAILED, T.HARNESS_CRASH),
+            self.one("a", "t1", S.PASSED, T.NONE),
+            self.one("a", "t2", S.FAILED, T.CONTEXT_OVERFLOW),
+        ]
+        md = self.render(trials)
+        section = md.split("## Failure reasons\n", 1)[1].strip().split("\n\n")[0]
+        self.assertEqual(
+            section.splitlines(),
+            [
+                "| Harness | Model | Reason | Trials |",
+                "|---|---|---|---|",
+                "| a | m | context_overflow | 1 |",
+                "| b | m | harness_crash | 1 |",
+                "| b | m | rate_limit | 2 |",
+            ],
+        )
+
+    def test_no_section_without_a_reason(self) -> None:
+        md = self.render(
+            [
+                self.one("a", "t1", TrialStatus.PASSED, None),
+                self.one("a", "t2", TrialStatus.FAILED, TerminationReason.NONE),
+            ]
+        )
+        self.assertNotIn("Failure reasons", md)
+
+
+class NoiseColumnTests(unittest.TestCase):
+    @staticmethod
+    def trials(reps: int, flips: int) -> list[Any]:
+        out = []
+        for i in range(20):
+            for rep in range(1, reps + 1):
+                passed = not (i < flips and rep == 2)
+                out.append(
+                    trial(
+                        target=target(harness="h", model="m"),
+                        task_id=f"t{i}",
+                        rep=rep,
+                        status=TrialStatus.PASSED if passed else TrialStatus.FAILED,
+                    )
+                )
+        return out
+
+    def test_timeouts_do_not_count_in_the_rerun_noise(self) -> None:
+        out = []
+        for i in range(20):
+            for rep, status in ((1, TrialStatus.PASSED), (2, TrialStatus.TIMEOUT)):
+                out.append(trial(target=target(harness="h", model="m"), task_id=f"t{i}", rep=rep, status=status))
+        (entry,) = aggregate(out, "auto")
+        self.assertIsNone(entry["rerun_disagreement"])
+
+    def test_report_has_noise_column(self) -> None:
+        trials = self.trials(2, 4)
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual(entry["rerun_disagreement"], 0.2)
+        md = render_markdown([entry], trials, "auto", NOW)
+        self.assertIn("| Errors | Wasted cost | Noise |", md)
+        row = next(line for line in md.splitlines() if line.startswith("| 1 |"))
+        self.assertTrue(row.endswith("| 20% |"), row)
+        one = self.trials(1, 0)
+        (entry,) = aggregate(one, "auto")
+        self.assertIsNone(entry["rerun_disagreement"])
+        row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
+        self.assertTrue(row.endswith("| - |"), row)
+
+    def test_noise_is_the_last_csv_column_and_unknown_is_empty(self) -> None:
+        path: Path = fixtures.tmpdir(self) / "s.csv"
+        write_csv(aggregate(self.trials(2, 4), "auto"), path)
+        header, row = path.read_text().splitlines()
+        self.assertEqual(header.split(",")[-3:], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-1], "0.2")
+        write_csv(aggregate(self.trials(1, 0), "auto"), path)
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-1], "")
+
+
 if __name__ == "__main__":
     unittest.main()
 ```
@@ -15662,7 +16507,7 @@ from hbench.core.schema import schema_document
 from hbench.profiles import apply_litellm_profile
 from test_api import ApiTestCase
 from test_core_models import T0, run_info
-from test_decide import make, null_trial
+from test_decide import make, noise_runs, null_trial
 from test_litellm import ScriptedServer, ok
 
 ROOT = fixtures.ROOT
@@ -16361,6 +17206,20 @@ class DecisionCommandTests(unittest.TestCase):
         if os.access(run_a + "/run.json", os.R_OK):  # running as root: permissions do not apply
             return
         self.assertIn("cannot be read", str(self.fails("recommend", run_a)))
+
+    def test_noise_margin_option(self) -> None:
+        run_a, run_b = (self.write_run(c * 32, t) for c, t in zip("ab", noise_runs(), strict=True))
+        out, _ = self.main("compare", run_a, run_b)
+        self.assertIn("difference within rerun noise (cross 24%, rerun 22%)", out)
+        out, _ = self.main("compare", run_a, run_b, "--noise-margin", "0")
+        self.assertNotIn("within rerun noise", out)
+        out, _ = self.main("recommend", run_a, "--noise-margin", "1.5", "--json")
+        self.assertEqual(json.loads(out)["noisy"], [])
+
+    def test_a_bad_noise_margin_is_rejected(self) -> None:
+        run_a, run_b = (self.write_run(c * 32, t) for c, t in zip("ab", noise_runs(), strict=True))
+        self.assertIn("noise_margin", str(self.fails("compare", run_a, run_b, "--noise-margin", "-1")))
+        self.assertIn("noise_margin", str(self.fails("recommend", run_a, "--noise-margin", "-1")))
 
     def test_compare_errors_exit_with_a_message(self) -> None:
         run_a, run_b = self.runs()
@@ -20437,7 +21296,7 @@ class FakeDockerRunTests(RunTestCase):
                 trial["image_digest"],
                 trial["schema_version"],
             ),
-            (f"docker:{IMAGE}", True, "1.5.0", f"sha256:{DIGEST}", "1.5.0"),
+            (f"docker:{IMAGE}", True, "1.6.0", f"sha256:{DIGEST}", "1.6.0"),
         )
 
     def test_a_container_that_outlives_the_timeout_is_removed_before_the_next_step(self) -> None:
@@ -20497,7 +21356,7 @@ from unittest import mock
 import fixtures
 import harness_bench as hb
 from hbench import results
-from hbench.core.convert import row_from_trial, trial_from_row
+from hbench.core.convert import row_from_trial, trial_from_row, trials_from_rows
 from hbench.core.ids import trial_id
 from hbench.core.models import RunInfo, TrialStatus
 from hbench.results import (
@@ -20600,6 +21459,32 @@ class RunWriterResumeTests(unittest.TestCase):
         for t in trials:
             writer.append_once(t)
         return writer
+
+    def test_append_once_replaces_error_only(self) -> None:
+        out = fixtures.tmpdir(self)
+        err = trial(trial_id="1" * 16, status=TrialStatus.ERROR)
+        passed = trial(trial_id="1" * 16, status=TrialStatus.PASSED)
+        writer = self.make(out, err)
+        self.assertEqual(writer.finished_trial_ids(), set())
+        self.assertIs(writer.append_once(passed), passed)
+        self.assertEqual((writer.trials(), writer.finished_trial_ids()), ([passed], {"1" * 16}))
+        again = trial(trial_id="1" * 16, status=TrialStatus.FAILED)
+        self.assertEqual(writer.append_once(again), passed)
+        self.assertEqual(len(writer.trials_path.read_text().splitlines()), 2)
+        other = RunWriter.open_existing(out, "a" * 32)  # a fresh cursor reads the whole file
+        self.assertEqual(other.append_once(again), passed)
+
+    def test_a_later_error_replaces_an_earlier_error_and_readers_see_the_last_line_once(self) -> None:
+        out = fixtures.tmpdir(self)
+        first = trial(trial_id="1" * 16, status=TrialStatus.ERROR, latency_s=1.0)
+        second = trial(trial_id="1" * 16, status=TrialStatus.ERROR, latency_s=2.0)
+        other = trial(trial_id="2" * 16, rep=2)
+        writer = self.make(out, first, other)
+        self.assertIs(writer.append_once(second), second)
+        self.assertEqual(writer.trials(), [second, other])
+        _, read = results.read_run(writer.run_dir)
+        self.assertEqual(read, [second, other])
+        self.assertEqual(results.read_trials(out), [second, other])
 
     def test_open_existing_keeps_the_run_and_appends_to_its_trials(self) -> None:
         out = fixtures.tmpdir(self)
@@ -21065,6 +21950,74 @@ class ResumeRunTests(RunTestCase):
             (after.run_id, after.targets, after.started_at), (before.run_id, before.targets, before.started_at)
         )
         self.assertIsNotNone(after.finished_at)
+
+    def error_then_pass(self) -> Path:
+        """A run whose only trial ended in a rate limit (no retry), and a flag that lets the next agent run pass."""
+        flag, counts = self.base / "once.flag", self.base / "runs.txt"
+        self.counts = counts
+        for h in self.cfg["harnesses"].values():
+            h["env"].update({"FAKE_RUN_COUNT_FILE": str(counts), "FAKE_ONCE_FLAG": str(flag)})
+        self.cfg["matrix"] = [{"harness": "claude", "model": "rate-limit-once"}]
+        with mock.patch.object(hb, "MAX_INFRA_RETRIES", 0):
+            run_dir = self.first_run()
+        self.assertEqual([t["status"] for t in self.trials(run_dir)], ["error"])
+        return run_dir
+
+    def test_resume_reruns_error_trial(self) -> None:
+        run_dir = self.error_then_pass()
+        out = self.cmd_run(resume=run_dir.name)
+        self.assertEqual(
+            (out.count("run   "), out.count("skip  "), len(self.counts.read_text().splitlines())), (1, 0, 2)
+        )
+        lines = self.trials(run_dir)
+        self.assertEqual([t["status"] for t in lines], ["error", "passed"])  # append-only: a new line, same id
+        self.assertEqual(len({t["trial_id"] for t in lines}), 1)
+        stored = RunWriter.open_existing(self.base / "results", run_dir.name).trials()
+        self.assertEqual([t.status for t in stored], [TrialStatus.PASSED])
+        self.assertEqual(len(rows_of(self.base)), 2)
+        again = self.cmd_run(resume=run_dir.name)
+        self.assertEqual((again.count("run   "), len(self.trials(run_dir))), (0, 2))
+
+    def test_resume_keeps_passed_trial(self) -> None:
+        self.cfg["matrix"] = [{"harness": "claude", "model": "fix"}]
+        run_dir = self.first_run()
+        before = (run_dir / "trials.jsonl").read_text()
+        out = self.cmd_run(resume=run_dir.name)
+        self.assertEqual(
+            (out.count("run   "), out.count("skip  "), (run_dir / "trials.jsonl").read_text()), (0, 1, before)
+        )
+
+    def test_report_counts_rerun_trial_once(self) -> None:
+        run_dir = self.error_then_pass()
+        self.cmd_run(resume=run_dir.name)
+        rows = rows_of(self.base)
+        self.assertEqual((len(rows), rows[0]["termination_reason"]), (2, "rate_limit"))
+        fixtures.call_quiet(hb.cmd_report, args(), self.cfg, self.base)
+        summary = (self.base / "results" / "summary.md").read_text()
+        self.assertIn("1/1", summary)
+        self.assertNotIn("0/1", summary)
+        self.assertEqual([t.status for t in trials_from_rows(rows)], [TrialStatus.PASSED])
+
+    def test_an_error_trial_that_errors_again_gets_one_legacy_row_per_record(self) -> None:
+        run_dir = self.error_then_pass()
+        (self.base / "once.flag").unlink()  # the agent rate-limits again on the rerun
+        with mock.patch.object(hb, "MAX_INFRA_RETRIES", 0):
+            self.cmd_run(resume=run_dir.name)
+        self.assertEqual([t["status"] for t in self.trials(run_dir)], ["error", "error"])
+        self.assertEqual(len(rows_of(self.base)), 2)
+        writer = RunWriter.open_existing(self.base / "results", run_dir.name)
+        hb.restore_legacy_rows(writer, self.base / "results" / "results.jsonl")  # nothing is missing
+        self.assertEqual(len(rows_of(self.base)), 2)
+
+    def test_restore_legacy_rows_uses_the_last_record_of_a_trial(self) -> None:
+        run_dir = self.error_then_pass()
+        self.cmd_run(resume=run_dir.name)
+        results_path = self.base / "results" / "results.jsonl"
+        results_path.write_text(results_path.read_text().splitlines(keepends=True)[0])  # only the error row survived
+        writer = RunWriter.open_existing(self.base / "results", run_dir.name)
+        hb.restore_legacy_rows(writer, results_path)
+        rows = rows_of(self.base)
+        self.assertEqual([("termination_reason" in r, r["passed"]) for r in rows], [(True, False), (False, True)])
 
 
 class KillAndResumeTests(unittest.TestCase):
@@ -21927,10 +22880,11 @@ import re
 import sqlite3
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import fixtures
-from hbench.core.models import GraderResult, TrialStatus
+from hbench.core.models import GraderResult, TerminationReason, TrialStatus
 from hbench.sinks.base import SinkError
 from hbench.sinks.sqlite import SCHEMA_PATH, SqliteSink
 from sink_helpers import make_info, make_trial, with_usage
@@ -22043,6 +22997,113 @@ class SqliteSinkTests(SqliteTestCase):
         self.assertEqual(docs.read_text(), SCHEMA_PATH.read_text())
 
 
+class TerminationReasonTests(SqliteTestCase):
+    def reasons(self) -> dict[str, str | None]:
+        return dict(self.db().execute("SELECT task_id, termination_reason FROM trials"))
+
+    def test_sqlite_stores_termination_reason(self) -> None:
+        errored = make_trial(task_id="a", status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        self.sink.open(make_info())
+        self.sink.write(errored)
+        self.sink.write(make_trial(task_id="b"))
+        self.sink.close(make_info())
+        self.assertEqual(self.reasons(), {"a": "rate_limit", "b": None})
+
+    def test_sqlite_adds_column_to_existing_database(self) -> None:
+        old_schema = SCHEMA_PATH.read_text().replace(",\n    termination_reason TEXT", "")
+        self.assertNotIn("termination_reason", old_schema)
+        self.path.parent.mkdir(parents=True)
+        con = sqlite3.connect(self.path)
+        con.executescript(old_schema)
+        con.execute("INSERT INTO runs VALUES ('old', 't', NULL, '0', 'c', 's', 'local-tmp', 1, '1.5.0')")
+        con.execute(
+            "INSERT INTO trials (trial_id, run_id, task_id, suite_version, harness, harness_version, model, target_id,"
+            " rep, status, passed, latency_s, started_at, sandboxed, usage_parsed, cost_source)"
+            " VALUES ('t0', 'old', 'x', 's', 'h', '1', 'm', 'h/m', 1, 'passed', 1, 1.0, 't', 1, 0, 'unknown')"
+        )
+        con.commit()
+        con.close()
+        self.sink.open(make_info())
+        self.sink.write(make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.AGENT_TIMEOUT))
+        self.sink.close(make_info())
+        self.assertEqual(self.count("trials"), 2)
+        old = self.db().execute("SELECT termination_reason FROM trials WHERE trial_id = 't0'").fetchone()
+        self.assertEqual(old, (None,))
+        self.assertEqual(list(self.reasons().values()), [None, "agent_timeout"])
+        self.sink = SqliteSink(self.path)  # opening a database that already has the column changes nothing
+        self.sink.open(make_info())
+        self.sink.close(make_info())
+
+    def test_a_rerun_that_turns_an_error_into_a_pass_leaves_the_latest_record(self) -> None:
+        errored = make_trial(
+            status=TrialStatus.ERROR,
+            termination_reason=TerminationReason.RATE_LIMIT,
+            graders=(
+                GraderResult(grader="a", grader_version="1", passed=False),
+                GraderResult(grader="b", grader_version="1", passed=False),
+            ),
+        )
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        self.sink.open(make_info())
+        self.sink.write(errored)
+        self.sink.write(passed)
+        self.sink.close(make_info())
+        self.assertEqual(
+            self.db().execute("SELECT status, passed, termination_reason FROM trials").fetchall(),
+            [("passed", 1, None)],
+        )
+        self.assertEqual(self.db().execute("SELECT grader FROM grader_results").fetchall(), [("hidden_tests",)])
+
+
+class Racing:
+    """A connection whose column check misses the column that is already there, as when another process just added
+    it. With `alter_error`, the ALTER fails with that error instead."""
+
+    def __init__(self, db: sqlite3.Connection, alter_error: str | None = None) -> None:
+        self.db = db
+        self.alter_error = alter_error
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.db.__enter__()
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self.db.__exit__(*exc)
+
+    def execute(self, sql: str, *params: Any) -> sqlite3.Cursor:
+        if sql.startswith("PRAGMA table_info"):
+            sql = "SELECT 1, 2 WHERE 0"
+        elif sql.startswith("ALTER") and self.alter_error:
+            raise sqlite3.OperationalError(self.alter_error)
+        return self.db.execute(sql, *params)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.db, name)
+
+
+class MigrationRaceTests(SqliteTestCase):
+    def test_a_column_added_by_another_process_is_not_an_error(self) -> None:
+        real_connect = sqlite3.connect
+        with mock.patch.object(sqlite3, "connect", lambda *a, **k: Racing(real_connect(*a, **k))):
+            self.sink.open(make_info())
+        self.sink.close(make_info())
+        self.assertEqual(self.count("runs"), 1)
+
+    def test_any_other_migration_error_is_raised(self) -> None:
+        real_connect = sqlite3.connect
+        with (
+            mock.patch.object(sqlite3, "connect", lambda *a, **k: Racing(real_connect(*a, **k), "database is locked")),
+            self.assertRaisesRegex(sqlite3.OperationalError, "locked"),
+        ):
+            self.sink.open(make_info())
+
+    def test_opening_twice_keeps_the_column_once(self) -> None:
+        for _ in range(2):
+            self.sink.open(make_info())
+            self.sink.close(make_info())
+        columns = [r[1] for r in self.db().execute("PRAGMA table_info(trials)")]
+        self.assertEqual(columns.count("termination_reason"), 1)
+
+
 class ScorecardTests(SqliteTestCase):
     """Two targets, two tasks, two reps each. `good` always passes at $0.5 a trial; `flaky` passes `a` once and never
     `b`, and the cost of one of its trials is unknown."""
@@ -22069,6 +23130,15 @@ class ScorecardTests(SqliteTestCase):
 
     def test_every_query_of_the_file_is_found_and_runs(self) -> None:
         self.assertEqual(set(queries()), {"pass_rate", "pass_hat_k", "cost_per_success"})
+
+    def test_an_error_trial_is_left_out_of_every_query(self) -> None:
+        before = {name: self.run_query(name) for name in queries()}
+        sink = SqliteSink(self.path)
+        sink.open(make_info())
+        sink.write(make_trial(task_id="c", harness="good", rep=1, status=TrialStatus.ERROR, cost=9.0))
+        sink.write(make_trial(task_id="c", harness="flaky", rep=1, status=TrialStatus.ERROR, cost=9.0))
+        sink.close(make_info())
+        self.assertEqual({name: self.run_query(name) for name in queries()}, before)
 
     def test_pass_rate(self) -> None:
         self.assertEqual(self.run_query("pass_rate"), {"good/fix": (4, 4, 1.0), "flaky/fix": (4, 1, 0.25)})
@@ -22111,7 +23181,7 @@ import fake_collector
 import fixtures
 from hbench import net
 from hbench.core.ids import trial_id
-from hbench.core.models import TrialStatus
+from hbench.core.models import TerminationReason, TrialStatus
 from hbench.sinks import SinkError, sinks_for
 from hbench.sinks.feed import SinkFeed
 from hbench.sinks.otlp import TRACES_FILE, OtlpSink, run_span_id
@@ -22379,6 +23449,91 @@ class ReplayTests(OtlpTestCase):
             self.sink().close(make_info())
 
 
+class SpanReasonTests(OtlpTestCase):
+    def test_otlp_span_has_reason_only_when_set(self) -> None:
+        sink = self.sink()
+        sink.open(make_info())
+        sink.write(make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT))
+        sink.write(make_trial(rep=2))
+        first, second = (attributes_of(span_of(r)) for r in file_requests(self.trace_file))
+        self.assertEqual(first["eval.termination_reason"], {"stringValue": "rate_limit"})
+        self.assertNotIn("eval.termination_reason", second)
+
+
+class RerunTests(OtlpTestCase):
+    def spans_of_trial(self, trial_id: str) -> list[dict[str, Any]]:
+        spans = [span_of(r) for r in file_requests(self.trace_file)]
+        return [s for s in spans if s["spanId"] == trial_id]
+
+    def status_of(self, span: dict[str, Any]) -> str:
+        return str(attributes_of(span)["eval.status"]["stringValue"])
+
+    def test_a_rerun_of_an_error_trial_ends_with_the_passed_span_last_and_is_posted(self) -> None:
+        collector, url = self.start_collector()
+        errored = make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.RATE_LIMIT)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        sink = self.sink(endpoint=url)
+        sink.open(make_info(finished=False))
+        sink.write(errored)
+        resumed = self.sink(endpoint=url)  # a resume opens the sink again
+        resumed.open(make_info(finished=False))
+        resumed.write(passed)
+        spans = self.spans_of_trial(errored.trial_id)
+        self.assertEqual([self.status_of(s) for s in spans], ["error", "passed"])
+        self.assertNotIn("eval.termination_reason", attributes_of(spans[-1]))
+        self.assertEqual(len(collector.requests), 2)
+
+    def test_the_same_sink_instance_sees_the_error_it_wrote_itself(self) -> None:
+        errored = make_trial(status=TrialStatus.ERROR)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        sink = self.sink()
+        sink.open(make_info(finished=False))
+        sink.write(errored)
+        sink.write(passed)
+        sink.write(passed)  # a passed span is final
+        self.assertEqual([self.status_of(s) for s in self.spans_of_trial(errored.trial_id)], ["error", "passed"])
+
+    def test_a_passed_span_is_never_replaced_by_a_later_error_attempt(self) -> None:
+        passed = make_trial()
+        errored = dataclasses.replace(make_trial(status=TrialStatus.ERROR), trial_id=passed.trial_id)
+        sink = self.sink()
+        sink.open(make_info(finished=False))
+        sink.write(passed)
+        sink.write(errored)
+        again = self.sink()
+        again.open(make_info(finished=False))
+        again.write(errored)
+        self.assertEqual([self.status_of(s) for s in self.spans_of_trial(passed.trial_id)], ["passed"])
+
+    def test_the_run_span_stays_deduplicated(self) -> None:
+        for _ in range(2):
+            sink = self.sink()
+            sink.open(make_info())
+            sink.close(make_info())
+        self.assertEqual(len(file_requests(self.trace_file)), 1)
+
+
+class ExportRepairTests(OtlpTestCase):
+    def test_export_repairs_a_stale_error_span(self) -> None:
+        errored = make_trial(status=TrialStatus.ERROR, termination_reason=TerminationReason.PROVIDER_ERROR)
+        passed = dataclasses.replace(make_trial(), trial_id=errored.trial_id)
+        first = self.sink()
+        first.open(make_info())
+        first.write(errored)
+        first.close(make_info())
+        replay = self.sink()  # `export` sends the last record of each trial through the same path
+        replay.open(make_info())
+        replay.write(passed)
+        replay.close(make_info())
+        spans = [span_of(r) for r in file_requests(self.trace_file) if span_of(r)["name"] == "eval.trial"]
+        statuses = [attributes_of(s)["eval.status"]["stringValue"] for s in spans]
+        self.assertEqual(statuses, ["error", "passed"])
+        replay_again = self.sink()
+        replay_again.open(make_info())
+        replay_again.write(passed)
+        self.assertEqual(len(file_requests(self.trace_file)), 3)  # error, passed, run
+
+
 class CollectorTests(OtlpTestCase):
     def test_every_span_is_posted_to_v1_traces_with_the_json_content_type_and_the_headers(self) -> None:
         secret = fixtures.fake_secret("otlp")
@@ -22598,7 +23753,7 @@ def outcome(base: Path) -> dict[str, Any]:
 class WithoutSinksTests(SinkRunTestCase):
     def test_a_run_without_sinks_writes_no_sink_file(self) -> None:
         fixtures.call_quiet(hb.cmd_run, args(only=["claude"]), self.cfg, self.base)
-        self.assertEqual([p.name for p in self.run_dir().iterdir()], ["run.json", "trials.jsonl"])
+        self.assertEqual(sorted(p.name for p in self.run_dir().iterdir()), ["run.json", "trials.jsonl"])
 
     def test_the_agent_gets_the_run_and_trial_ids_and_still_not_the_spend_key(self) -> None:
         self.cfg["litellm"] = {"base_url": "http://127.0.0.1:1", "api_key": "${HB_SPEND_KEY}"}
@@ -23142,6 +24297,23 @@ class RunTrialTests(ApiTestCase):
         self.assertEqual(second, first)
         self.assertEqual(len(read_run(self.run_dir(run.run_id))[1]), 1)
         self.assertEqual(len(rows_of(self.base)), 1)
+
+    def test_an_error_trial_is_run_again(self) -> None:
+        self.cfg["matrix"] = [{"harness": "claude", "model": "rate-limit"}]
+        self.config = self.write_config()
+        run, specs = self.start()
+        with fixtures.quiet():
+            first = api.run_trial(self.config, specs[0], allow_unsandboxed=True)
+        self.assertFalse(first.scored)
+        with (
+            fixtures.quiet(),
+            mock.patch.object(hb, "run_trial_isolated", wraps=hb.run_trial_isolated) as spy,
+        ):
+            second = api.run_trial(self.config, specs[0], allow_unsandboxed=True)
+        spy.assert_called_once()
+        self.assertFalse(second.scored)
+        self.assertEqual(second.trial_id, first.trial_id)
+        self.assertEqual(read_run(self.run_dir(run.run_id))[1][-1], second)
 
     def test_two_workers_that_ran_the_same_trial_leave_one_record(self) -> None:
         run, specs = self.start(only=["claude"])

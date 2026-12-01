@@ -198,7 +198,8 @@ def _resolve(config: Config, spec: TrialSpec) -> Any:
 
 
 def _recorded(trials: Sequence[TrialResult], spec: TrialSpec) -> TrialResult | None:
-    return next((t for t in trials if t.trial_id == spec.trial_id), None)
+    """The trial's record, unless it is an `error`: that one is run again (ADR 0014)."""
+    return next((t for t in trials if t.trial_id == spec.trial_id and t.scored), None)
 
 
 def _check_in_plan(config: Config, spec: TrialSpec, planned: Any, info: RunInfo) -> None:

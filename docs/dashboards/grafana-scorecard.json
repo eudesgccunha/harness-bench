@@ -67,8 +67,8 @@
             "uid": "${DS_BENCH}"
           },
           "queryType": "table",
-          "queryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;",
-          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;"
+          "queryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;",
+          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS trials,\n       SUM(passed) AS passed,\n       1.0 * SUM(passed) / COUNT(*) AS pass_rate\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY pass_rate DESC, target_id;"
         }
       ],
       "fieldConfig": {
@@ -102,8 +102,8 @@
             "uid": "${DS_BENCH}"
           },
           "queryType": "table",
-          "queryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;",
-          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;"
+          "queryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    WHERE status <> 'error'\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;",
+          "rawQueryText": "SELECT target_id,\n       COUNT(*) AS tasks,\n       SUM(all_passed) AS tasks_always_passed,\n       1.0 * SUM(all_passed) / COUNT(*) AS pass_hat_k\nFROM (\n    SELECT target_id, task_id, MIN(passed) AS all_passed\n    FROM trials\n    WHERE status <> 'error'\n    GROUP BY target_id, task_id\n) AS per_task\nGROUP BY target_id\nORDER BY pass_hat_k DESC, target_id;"
         }
       ],
       "fieldConfig": {
@@ -137,8 +137,8 @@
             "uid": "${DS_BENCH}"
           },
           "queryType": "table",
-          "queryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;",
-          "rawQueryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;"
+          "queryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;",
+          "rawQueryText": "SELECT target_id,\n       SUM(passed) AS solved,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS total_cost_usd,\n       CASE WHEN COUNT(cost_usd) = COUNT(*) AND SUM(passed) > 0 THEN SUM(cost_usd) / SUM(passed) END AS cost_per_success\nFROM trials\nWHERE status <> 'error'\nGROUP BY target_id\nORDER BY cost_per_success IS NULL, cost_per_success, target_id;"
         }
       ],
       "fieldConfig": {

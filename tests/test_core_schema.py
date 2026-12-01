@@ -26,6 +26,13 @@ class ValidateContractTests(unittest.TestCase):
         self.assertEqual(validate(run_info().to_dict(), RUN_SCHEMA), [])
         self.assertEqual(validate(run_info(finished_at=trial().started_at).to_dict(), RUN_SCHEMA), [])
 
+    def test_a_termination_reason_is_accepted_and_a_bogus_one_rejected(self) -> None:
+        d = trial(termination_reason=models.TerminationReason.RATE_LIMIT).to_dict()
+        self.assertEqual(d["termination_reason"], "rate_limit")
+        self.assertEqual(validate(d, TRIAL_SCHEMA), [])
+        d["termination_reason"] = "cosmic_rays"
+        self.assertEqual(len(validate(d, TRIAL_SCHEMA)), 1)
+
     def test_wrong_type_names_the_path(self) -> None:
         d = trial().to_dict()
         d["usage"]["input_tokens"] = "ten"
@@ -97,10 +104,10 @@ class ValidateContractTests(unittest.TestCase):
     def test_schema_document_holds_both_schemas_with_ids(self) -> None:
         doc = schema_document()
         self.assertEqual((doc["trial"], doc["run"], doc["trial_spec"]), (TRIAL_SCHEMA, RUN_SCHEMA, TRIAL_SPEC_SCHEMA))
-        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.5.0"))
-        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.5.0"))
-        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.5.0"))
-        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.5.0"))
+        self.assertTrue(TRIAL_SCHEMA["$id"].endswith("/trial/1.6.0"))
+        self.assertTrue(RUN_SCHEMA["$id"].endswith("/run/1.6.0"))
+        self.assertTrue(TRIAL_SPEC_SCHEMA["$id"].endswith("/trial_spec/1.6.0"))
+        self.assertTrue(TARGET_DECISION_SCHEMA["$id"].endswith("/target_decision/1.6.0"))
         self.assertEqual(doc["target_decision"], TARGET_DECISION_SCHEMA)
 
     def test_a_target_decision_validates_and_a_forged_one_does_not(self) -> None:

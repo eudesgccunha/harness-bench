@@ -9,7 +9,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from hbench.core.models import CONSTRAINT_KEYS, SCHEMA_VERSION, CostSource, TrialStatus
+from hbench.core.models import CONSTRAINT_KEYS, SCHEMA_VERSION, CostSource, TerminationReason, TrialStatus
 
 _ID_BASE = "https://harness-bench.local/schema"
 _DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -92,6 +92,7 @@ TRIAL_SCHEMA: dict[str, Any] = {
             "image_digest": _NULLABLE_STRING,
             "trace_id": _NULLABLE_STRING,
             "artifact_uri": _NULLABLE_STRING,
+            "termination_reason": {"enum": [*(r.value for r in TerminationReason), None]},
         },
         [
             "schema_version",
