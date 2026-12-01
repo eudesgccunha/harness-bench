@@ -1,0 +1,80 @@
+# Project metadata exists only to drive uv for dev tooling. The runtime has no dependencies (ADR 0001).
+
+[project]
+name = "harness-bench"
+version = "0.0.0"
+requires-python = ">=3.12"
+# The runtime is standard library only (ADR 0001). Dev tools live in the dev group (ADR 0004).
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+    "bandit==1.9.4",
+    "pre-commit==4.7.0",
+    "actionlint-py==1.7.12.25",
+    "coverage==7.17.5",
+]
+
+[tool.uv]
+package = false
+# Same uv in CI (setup-uv `version`) and locally, so uv.lock resolves identically.
+required-version = "==0.12.13"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "ANN"]
+# UP036: the explicit `sys.version_info < (3, 12)` guard gives a clear error message on old Pythons.
+# ANN401: `Any` is the honest type of config and JSON data.
+ignore = ["UP036", "ANN401"]
+
+[tool.ruff.lint.per-file-ignores]
+# ANN: the fizzbuzz sample is the code under test (a deliberately buggy repo), not part of the typed codebase.
+"suites/regression/fizzbuzz/**" = ["ANN"]
+# E501: long prose lines in the doc generator.
+"scripts/build_md.py" = ["E501"]
+# E501: long prose strings in the fake agent.
+"tests/fake_agent.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+# Every Python file of the repo: the engine, the wrapper, the doc generator, the tests, the `hbench` package and the adapters.
+files = ["harness_bench.py", "harness_bench_litellm.py", "scripts", "tests", "hbench", "adapters"]
+
+[tool.bandit]
+# B404: importing subprocess is the engine's job.
+# B603: subprocess calls use list argv without a shell.
+# B310: urllib only talks to the configured LiteLLM, https enforced by check_litellm_url.
+# B602 (shell=True) is deliberately NOT skipped.
+skips = ["B404", "B603", "B310"]
+
+[tool.coverage.run]
+branch = true
+parallel = true
+# smoke and golden tests run the engine as subprocesses from copies in temp dirs: measure those too.
+patch = ["subprocess"]
+# Files are recorded relative to the cwd: the temp-dir copies run with cwd = temp dir, so
+# `harness_bench.py` there combines with the repo file of the same name.
+relative_files = true
+# `include` (not `source`) so the temp-dir copies match.
+include = [
+    "*/harness_bench.py",
+    "*/harness_bench_litellm.py",
+    "*/hbench/**/*.py",
+    "*/tests/fixtures.py",
+    "*/adapters/python/*.py",
+]
+omit = ["*/tests/fake_*.py", "*/tests/test_*.py", "*/tests/smoke.py"]
+
+[tool.coverage.report]
+# Version guards run before any test could import the module on an old Python.
+exclude_also = ["if sys\\.version_info < \\(3, 12\\):"]
+precision = 2
+fail_under = 100
+show_missing = true
+skip_empty = true
