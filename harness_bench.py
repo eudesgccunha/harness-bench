@@ -430,13 +430,17 @@ class TaskCheck:
     task_id: str
     untouched_passed: bool
     solution_passed: bool
+    lost: bool = False
+    """A container could not be shown to be gone, so the passes prove nothing."""
 
     @property
     def ok(self) -> bool:
-        return not self.untouched_passed and self.solution_passed
+        return not self.lost and not self.untouched_passed and self.solution_passed
 
     @property
     def status(self) -> str:
+        if self.lost:
+            return "container lost"
         problems = [
             *(["trivially passing"] if self.untouched_passed else []),
             *([] if self.solution_passed else ["solution fails"]),
@@ -452,9 +456,11 @@ def run_task_attempt(
     git_root: Path,
     tag: str,
     solution: Path | None,
+    lost: list[str],
 ) -> bool:
     """One attempt at `task` the way `run` makes it, with the files of `solution` copied over the repo in place of an
-    agent. Whether the graders passed. A sandbox failure is raised."""
+    agent. Whether the graders passed. A container that cannot be shown to be gone is recorded in `lost` and the
+    attempt fails; a sandbox that cannot be created is raised."""
     logs_dir = work_root / "logs"
     logs_dir.mkdir(exist_ok=True)
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
@@ -475,8 +481,8 @@ def run_task_attempt(
             with_task, secrets, load_redactor(cfg["judge"]) if uses_judge(with_task) else None
         ),
         snapshot_dir=lambda: Path(tempfile.mkdtemp(prefix=f".{tag}.protected-", dir=work_root)),
-        destroy=lambda session: session.destroy(),
-        lost=None,
+        destroy=lambda session: execution.destroy_or_warn(session, tag),
+        lost=lost,
         beat=lambda phase: None,
     )
     passed = attempt.run_attempt(request, attempt.CopySolution(solution)).passed
@@ -489,12 +495,15 @@ def validate_task_behavior(cfg: Mapping[str, Any], task: Mapping[str, Any], base
     solution. It runs repo and test code only through the engine path of `run`: `prepare_workdir`, `run_step` (so
     `wrap()`, the env allowlist and log redaction) and `rmtree_inside`. The caller has applied `require_sandbox`."""
     slug = textsafe.safe(task["id"])
+    lost: list[str] = []
     with tempfile.TemporaryDirectory(prefix="harness-bench-git-") as git_root:
-        untouched = run_task_attempt(cfg, task, base, work_root, Path(git_root), f"validate-{slug}-untouched", None)
-        solved = run_task_attempt(
-            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-solution", Path(task["solution"])
+        untouched = run_task_attempt(
+            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-untouched", None, lost
         )
-    return TaskCheck(task_id=task["id"], untouched_passed=untouched, solution_passed=solved)
+        solved = run_task_attempt(
+            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-solution", Path(task["solution"]), lost
+        )
+    return TaskCheck(task_id=task["id"], untouched_passed=untouched, solution_passed=solved, lost=bool(lost))
 
 
 def make_run_info(

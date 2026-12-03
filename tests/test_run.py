@@ -434,7 +434,7 @@ class RunTaskAttemptTests(unittest.TestCase):
 
     def attempt(self, task: dict[str, Any], solution: Path | None) -> bool:
         with fixtures.quiet():
-            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution)
+            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution, [])
 
     def test_a_solution_is_not_copied_through_a_symlink_the_repo_left_in_the_workdir(self) -> None:
         (self.repo / "esc").symlink_to("../..", target_is_directory=True)  # from the workdir: the dir above `work`

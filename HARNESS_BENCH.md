@@ -887,13 +887,17 @@ class TaskCheck:
     task_id: str
     untouched_passed: bool
     solution_passed: bool
+    lost: bool = False
+    """A container could not be shown to be gone, so the passes prove nothing."""
 
     @property
     def ok(self) -> bool:
-        return not self.untouched_passed and self.solution_passed
+        return not self.lost and not self.untouched_passed and self.solution_passed
 
     @property
     def status(self) -> str:
+        if self.lost:
+            return "container lost"
         problems = [
             *(["trivially passing"] if self.untouched_passed else []),
             *([] if self.solution_passed else ["solution fails"]),
@@ -909,9 +913,11 @@ def run_task_attempt(
     git_root: Path,
     tag: str,
     solution: Path | None,
+    lost: list[str],
 ) -> bool:
     """One attempt at `task` the way `run` makes it, with the files of `solution` copied over the repo in place of an
-    agent. Whether the graders passed. A sandbox failure is raised."""
+    agent. Whether the graders passed. A container that cannot be shown to be gone is recorded in `lost` and the
+    attempt fails; a sandbox that cannot be created is raised."""
     logs_dir = work_root / "logs"
     logs_dir.mkdir(exist_ok=True)
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
@@ -932,8 +938,8 @@ def run_task_attempt(
             with_task, secrets, load_redactor(cfg["judge"]) if uses_judge(with_task) else None
         ),
         snapshot_dir=lambda: Path(tempfile.mkdtemp(prefix=f".{tag}.protected-", dir=work_root)),
-        destroy=lambda session: session.destroy(),
-        lost=None,
+        destroy=lambda session: execution.destroy_or_warn(session, tag),
+        lost=lost,
         beat=lambda phase: None,
     )
     passed = attempt.run_attempt(request, attempt.CopySolution(solution)).passed
@@ -946,12 +952,15 @@ def validate_task_behavior(cfg: Mapping[str, Any], task: Mapping[str, Any], base
     solution. It runs repo and test code only through the engine path of `run`: `prepare_workdir`, `run_step` (so
     `wrap()`, the env allowlist and log redaction) and `rmtree_inside`. The caller has applied `require_sandbox`."""
     slug = textsafe.safe(task["id"])
+    lost: list[str] = []
     with tempfile.TemporaryDirectory(prefix="harness-bench-git-") as git_root:
-        untouched = run_task_attempt(cfg, task, base, work_root, Path(git_root), f"validate-{slug}-untouched", None)
-        solved = run_task_attempt(
-            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-solution", Path(task["solution"])
+        untouched = run_task_attempt(
+            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-untouched", None, lost
         )
-    return TaskCheck(task_id=task["id"], untouched_passed=untouched, solution_passed=solved)
+        solved = run_task_attempt(
+            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-solution", Path(task["solution"]), lost
+        )
+    return TaskCheck(task_id=task["id"], untouched_passed=untouched, solution_passed=solved, lost=bool(lost))
 
 
 def make_run_info(
@@ -10490,7 +10499,7 @@ python3 -m hbench suite validate [--config C] PATH...       # static checks and 
 python3 -m hbench suite validate --run --allow-unsandboxed PATH...
 ```
 
-`--run` is the behavioral check: for every task the graders must **fail** on the untouched repo and **pass** once `solution` is copied in. It runs repo and test code, so it goes through the same engine path as `run` (workdir outside the repo, `wrap()`, env allowlist, redacted logs) and follows the same sandbox rule: set `sandbox.prefix` in a `--config`, or pass `--allow-unsandboxed` inside a disposable VM. One line per task: `ok`, `trivially passing` or `solution fails`; the exit code is 1 when any task is not ok.
+`--run` is the behavioral check: for every task the graders must **fail** on the untouched repo and **pass** once `solution` is copied in. It runs repo and test code, so it goes through the same engine path as `run` (workdir outside the repo, `wrap()`, env allowlist, redacted logs) and follows the same sandbox rule: set `sandbox.prefix` in a `--config`, or pass `--allow-unsandboxed` inside a disposable VM. One line per task: `ok`, `trivially passing`, `solution fails` or `container lost` (a container could not be shown to be gone, so the task fails and the other tasks are still checked); the exit code is 1 when any task is not ok. A sandbox that cannot be removed at the end is only a warning.
 
 The report adds `## By suite kind` (solved/runs per pair for each kind) when the trials come from more than one kind, and a warning for every regression task a non-null pair did not solve. Without suites the report does not change.
 
@@ -13801,7 +13810,7 @@ class RunTaskAttemptTests(unittest.TestCase):
 
     def attempt(self, task: dict[str, Any], solution: Path | None) -> bool:
         with fixtures.quiet():
-            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution)
+            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution, [])
 
     def test_a_solution_is_not_copied_through_a_symlink_the_repo_left_in_the_workdir(self) -> None:
         (self.repo / "esc").symlink_to("../..", target_is_directory=True)  # from the workdir: the dir above `work`
@@ -16780,6 +16789,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -17093,6 +17103,20 @@ class SuiteCommandTests(unittest.TestCase):
         out = self.call("suite", "validate", "--run", str(self.suite), code=1)
         self.assertIn("No sandbox configured", out)
         self.assertNotIn("fizz/fizzbuzz", out)
+
+    def test_a_lost_container_does_not_stop_the_validation_of_the_other_tasks(self) -> None:
+        fixtures.write_fizzbuzz_suite(self.base, "second", "regression")
+
+        def check(cfg: Any, task: Any, base: Path, work_root: Path) -> Any:
+            engine = importlib.import_module("harness_bench")
+            lost = task["id"].startswith("fizz/")
+            return engine.TaskCheck(task["id"], untouched_passed=False, solution_passed=True, lost=lost)
+
+        argv = ["suite", "validate", "--run", "--allow-unsandboxed", str(self.suite), str(self.base / "suites/second")]
+        with mock.patch("harness_bench.validate_task_behavior", check):
+            out = self.call(*argv, code=1)
+        self.assertIn("fizz/fizzbuzz: container lost", out)
+        self.assertIn("second/fizzbuzz: ok", out)
 
     def test_validate_run_uses_the_sandbox_prefix_of_the_config(self) -> None:
         marker = self.base / "sandboxed.txt"
