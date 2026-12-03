@@ -7,7 +7,7 @@
 The first draft of this plan was written from the README only. The section
 [Adaptations to repo rules](#adaptations-to-repo-rules) records where it changed after
 reading the code. The decisions are in [`adr/`](adr/), the terms in
-[`../CONTEXT.md`](../CONTEXT.md) and the current structure in
+[`../GLOSSARY.md`](../GLOSSARY.md) and the current structure in
 [`architecture.md`](architecture.md).
 
 ---
@@ -55,7 +55,7 @@ reading the code. The decisions are in [`adr/`](adr/), the terms in
 | Python ≥ 3.11 | Both scripts exit below 3.12 | Python 3.12 |
 | Fake harness to be written (Phase 0) | `tests/fake_agent.py` already mimics every CLI | Reuse it |
 | Resume a run (Phase 6) | `done_keys` already skips finished `(task, harness, model, rep)` rows | Phase 6 keeps that key for a plain `run` and adds `run --resume RUN_ID`, which matches by `trial_id` ([ADR 0010](adr/0010-pluggable-sandbox-and-resume.md)) |
-| Target, trial, suite, grader | Code says pair, run, tasks, test | Glossary in [`CONTEXT.md`](../CONTEXT.md) |
+| Target, trial, suite, grader | Code says pair, run, tasks, test | Glossary in [`GLOSSARY.md`](../GLOSSARY.md) |
 | Separate `roadmap.md` items | M1–M16 overlap the phases | Each M-item now names its phase in [`roadmap.md`](roadmap.md) |
 
 ---

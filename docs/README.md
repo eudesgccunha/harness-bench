@@ -21,6 +21,6 @@
 | [Phase 8 plan](superpowers/plans/2026-11-25-phase-8-orchestrator-api.md) | Task-by-task plan for `hbench/api.py`, `TrialSpec`, concurrent-safe appends, the `plan`, `run-trial` and `finish` commands, the adapters and the guide |
 | [Phase 9 plan](superpowers/plans/2026-11-25-phase-9-decision.md) | Task-by-task plan for `TargetDecision`, `recommend`, `gate`, `compare` and the Exercism importer |
 
-Terms are defined in [`CONTEXT.md`](../CONTEXT.md).
+Terms are defined in [`GLOSSARY.md`](../GLOSSARY.md).
 
 The full reference, with every script and config, is [`HARNESS_BENCH.md`](../HARNESS_BENCH.md).
