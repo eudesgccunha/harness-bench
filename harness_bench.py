@@ -45,7 +45,7 @@ from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, Ter
 from hbench.termination import classify_agent  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, GradePlan, grade_plan  # noqa: E402
 from hbench.results import HEARTBEAT_FILE, Heartbeat, ResumeError, RunWriter, apply_gateway_costs  # noqa: E402
-from hbench.results import locked_append  # noqa: E402
+from hbench.results import locked_append, rewrite_locked  # noqa: E402
 from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noqa: E402
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
@@ -1126,19 +1126,27 @@ def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) 
     for row in logs:
         for t in row_tags(row):
             by_tag.setdefault(t, []).append(row)
-    matched = 0
+    matched = total = 0
     spend_by_tag = {}
-    for r in runs:
-        hits = by_tag.get(r.get("run_tag"), [])
-        if hits:
-            matched += 1
-            r["cost_litellm"] = sum(num(h, "spend") for h in hits)
-            spend_by_tag[r["run_tag"]] = r["cost_litellm"]
-            r["litellm_requests"] = len(hits)
-            r["litellm_prompt_tokens"] = sum(num(h, "prompt_tokens") for h in hits)
-            r["litellm_completion_tokens"] = sum(num(h, "completion_tokens") for h in hits)
-    results_path.write_text("".join(json.dumps(r) + "\n" for r in runs))
-    print(f"LiteLLM: {len(logs)} log rows, {matched}/{len(runs)} runs matched by tag")
+
+    def with_spend(text: str) -> str:
+        """The rows as they are now: other workers may have appended while the spend logs were read."""
+        nonlocal matched, total
+        current = list(json_lines(text))
+        total = len(current)
+        for r in current:
+            hits = by_tag.get(r.get("run_tag"), [])
+            if hits:
+                matched += 1
+                r["cost_litellm"] = sum(num(h, "spend") for h in hits)
+                spend_by_tag[r["run_tag"]] = r["cost_litellm"]
+                r["litellm_requests"] = len(hits)
+                r["litellm_prompt_tokens"] = sum(num(h, "prompt_tokens") for h in hits)
+                r["litellm_completion_tokens"] = sum(num(h, "completion_tokens") for h in hits)
+        return "".join(json.dumps(r) + "\n" for r in current)
+
+    rewrite_locked(results_path, with_spend)
+    print(f"LiteLLM: {len(logs)} log rows, {matched}/{total} runs matched by tag")
     print(f"contract: {apply_gateway_costs(results_path.parent, spend_by_tag)} trials updated")
     if matched < len(tagged):
         print(

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import IO, Any, Self, TextIO
+from typing import IO, Any, Self, TextIO, cast
 
 from hbench.core.models import ContractError, Costs, RunInfo, TrialResult, TrialStatus
 
@@ -58,7 +58,7 @@ def locked_append(path: Path, text: str) -> None:
     """Append `text` to `path` under an exclusive `flock`: write, flush, `fsync`, unlock. Workers on one run directory
     take turns, so no line is ever torn or interleaved (ADR 0012; it needs a filesystem where `flock` works). Under the
     lock no live writer is mid-write, so a last line without its newline was cut short by a crash: it is dropped."""
-    with path.open("a+b") as f, _exclusive(f):
+    with _locked_file(path, "a+b") as f:
         size = os.fstat(f.fileno()).st_size
         if size:
             f.seek(size - 1)
@@ -85,6 +85,23 @@ class LogCursor:
 
 
 @contextlib.contextmanager
+def _locked_file(path: Path, mode: str) -> Iterator[IO[Any]]:
+    """Open `path` under an exclusive `flock`. A rewrite replaces the file, so a writer that waited for the lock of
+    the old one opens the new one instead of writing where no reader looks."""
+    while True:
+        with path.open(mode) as f, _exclusive(f):
+            if os.stat(path).st_ino == os.fstat(f.fileno()).st_ino:
+                yield f
+                return
+
+
+def rewrite_locked(path: Path, change: Callable[[str], str]) -> None:
+    """Replace the text of the line file `path` with `change(text)`; appenders wait, so no line is lost."""
+    with _locked_file(path, "r") as f:
+        atomic_write(path, change(f.read()))
+
+
+@contextlib.contextmanager
 def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
     """Open the line file `path` for reading and appending under an exclusive `flock` and yield it with its complete
     lines. Under the lock no live writer is mid-write, so anything after the last newline was cut short by a crash and
@@ -93,7 +110,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
     Only the lines added since the `cursor`'s last read come back, so a long file is not read again for every line.
     A file that shrank or was replaced (another inode) is read from the start: `cursor.fresh` is True and
     `cursor.ids` and `cursor.errors` are emptied; the caller refills it from the lines it gets."""
-    with path.open("a+") as f, _exclusive(f):
+    with _locked_file(path, "a+") as f:
         stat = os.fstat(f.fileno())
         start = cursor.offset if cursor.inode == stat.st_ino and cursor.offset <= stat.st_size else 0
         f.seek(start)
@@ -106,7 +123,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
             cursor.ids.clear()
             cursor.errors.clear()
         cursor.fresh, cursor.inode, cursor.offset = start == 0, stat.st_ino, end
-        yield f, complete
+        yield cast(TextIO, f), complete
 
 
 @contextlib.contextmanager
@@ -309,14 +326,15 @@ def apply_gateway_costs(out_dir: Path, costs_by_tag: Mapping[str, float]) -> int
     valid = _valid_costs(costs_by_tag)
     updated = 0
     for path in sorted(out_dir.glob("*/trials.jsonl")):
-        try:
-            trials, matched = _rewritten(path, valid)
-        except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
-            print(f"warning: {path} skipped, not valid trial data: {e}")
-            continue
-        if matched:
-            atomic_write(path, "".join(json.dumps(t.to_dict()) + "\n" for t in trials))
-            updated += matched
+        with _locked_file(path, "r"):
+            try:
+                trials, matched = _rewritten(path, valid)
+            except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
+                print(f"warning: {path} skipped, not valid trial data: {e}")
+                continue
+            if matched:
+                atomic_write(path, "".join(json.dumps(t.to_dict()) + "\n" for t in trials))
+                updated += matched
     return updated
 
 
