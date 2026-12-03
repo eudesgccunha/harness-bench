@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0.0",
+  "name": "examples-more",
+  "version": "1.0.0",
+  "kind": "capability",
+  "description": "Two more small synthetic tasks written for this repository (MIT): an off-by-one bugfix and a small feature with edge cases. Stdlib only, offline.",
+  "tasks": [
+    {
+      "id": "pagination-bug",
+      "repo": "pagination-bug/repo",
+      "prompt": "paginate.py has bugs: pages start at 1 but get_page treats them as 0-based, and page_count drops a partial last page. Fix both functions. Do not ask questions.",
+      "hidden_tests": "pagination-bug/hidden_tests",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_pagination'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
+      "solution": "pagination-bug/solution",
+      "protected_paths": [],
+      "tags": [
+        "python",
+        "bugfix"
+      ],
+      "provenance": {
+        "source": "synthetic",
+        "license": "MIT",
+        "url": null
+      }
+    },
+    {
+      "id": "duration-parser",
+      "repo": "duration-parser/repo",
+      "prompt": "Implement parse_duration in durations.py as its docstring describes. Do not ask questions.",
+      "hidden_tests": "duration-parser/hidden_tests",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_duration'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
+      "solution": "duration-parser/solution",
+      "protected_paths": [],
+      "tags": [
+        "python",
+        "feature"
+      ],
+      "provenance": {
+        "source": "synthetic",
+        "license": "MIT",
+        "url": null
+      }
+    }
+  ]
+}
