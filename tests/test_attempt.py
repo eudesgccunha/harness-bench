@@ -1,6 +1,7 @@
-"""The attempt of `suite validate --run`: its order and what a lost container does to it."""
+"""Attempt execution: its order, its adapters and what a lost container does to `suite validate --run`."""
 
 import contextlib
+import io
 import os
 import unittest
 from pathlib import Path
@@ -73,7 +74,7 @@ class ValidateAttemptTests(unittest.TestCase):
 
     def attempt(self, task: dict[str, Any], solution: Path | None = None) -> bool:
         with fixtures.quiet():
-            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution)
+            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution, [])
 
     def test_changes_are_captured_before_protected_paths_are_restored(self) -> None:
         (self.repo / "guard.txt").write_text("ok")
@@ -87,20 +88,47 @@ class ValidateAttemptTests(unittest.TestCase):
         self.assertTrue(self.attempt(task))
         self.assertFalse(self.attempt(task, self.solution))
 
-    def test_a_container_lost_in_the_setup_step_interrupts_the_validation(self) -> None:
+    def check(self, task: dict[str, Any], **failure: Any) -> tuple[hb.TaskCheck, str]:
+        out = io.StringIO()
+        task = {**task, "solution": str(self.solution)}
+        with failing_sandbox(**failure), contextlib.redirect_stdout(out):
+            return hb.validate_task_behavior(self.cfg, task, self.base, self.work_root), out.getvalue()
+
+    def test_a_container_lost_in_the_setup_step_fails_the_task_with_its_own_status(self) -> None:
         task = {"id": "t", "repo": "repo", "setup": "true", "test": "true"}
-        with failing_sandbox(end_step=1), self.assertRaisesRegex(SandboxError, "still listed"):
-            self.attempt(task)
+        check, _ = self.check(task, end_step=1)
+        self.assertEqual((check.ok, check.status), (False, "container lost"))
 
-    def test_a_container_lost_in_a_grader_step_fails_that_grader(self) -> None:
-        task = {"id": "t", "repo": "repo", "test": "true"}
-        with failing_sandbox(end_step=1):
-            self.assertFalse(self.attempt(task))
+    def test_a_lost_container_in_the_untouched_pass_is_never_ok(self) -> None:
+        # without a loss this task is ok: it fails untouched and passes with the solution
+        (self.solution / "new.txt").write_text("n")
+        task = {"id": "t", "repo": "repo", "test": "test -e new.txt"}
+        self.assertTrue(self.check(task)[0].ok)
+        with mock.patch.object(hb, "run_task_attempt", self.lose_the_untouched_pass(hb.run_task_attempt)):
+            check, _ = self.check(task)
+        self.assertEqual((check.ok, check.status), (False, "container lost"))
 
-    def test_a_sandbox_that_cannot_be_destroyed_interrupts_the_validation(self) -> None:
+    @staticmethod
+    def lose_the_untouched_pass(real: Any) -> Any:
+        def attempt_once(*args: Any) -> bool:
+            *rest, solution, lost = args
+            if solution is None:
+                lost.append("container still listed")
+            return bool(real(*rest, solution, lost))
+
+        return attempt_once
+
+    def test_a_container_lost_in_a_grader_step_fails_the_task_with_its_own_status(self) -> None:
         task = {"id": "t", "repo": "repo", "test": "true"}
-        with failing_sandbox(destroy=True), self.assertRaisesRegex(SandboxError, "cannot remove"):
-            self.attempt(task)
+        check, _ = self.check(task, end_step=1)
+        self.assertEqual((check.ok, check.status), (False, "container lost"))
+
+    def test_a_sandbox_that_cannot_be_destroyed_only_warns(self) -> None:
+        (self.solution / "new.txt").write_text("n")
+        task = {"id": "t", "repo": "repo", "test": "test -e new.txt"}
+        check, out = self.check(task, destroy=True)
+        self.assertEqual((check.ok, check.status), (True, "ok"))
+        self.assertIn("warning: could not remove the sandbox of validate-t-solution", out)
 
 
 class RunAttemptTests(unittest.TestCase):
