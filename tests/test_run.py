@@ -10,6 +10,7 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench import workspace
 from hbench.core.models import INFRA_REASONS, TerminationReason
 from hbench.judge import JudgeError
 from hbench.sandboxes import SandboxError
@@ -51,7 +52,7 @@ class CmdRunTests(RunTestCase):
         self.assertIn("No sandbox configured", str(cm.exception.code))
 
     def test_a_git_older_than_2_40_still_runs_with_the_attributes_file_alone(self) -> None:
-        with mock.patch.object(hb, "git_version", return_value=(2, 34)):
+        with mock.patch.object(workspace, "git_version", return_value=(2, 34)):
             fixtures.call_quiet(hb.cmd_run, args(only=["claude"]), self.cfg, self.base)
         self.assertEqual([r["passed"] for r in rows_of(self.base)], [True])
 

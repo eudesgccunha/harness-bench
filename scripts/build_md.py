@@ -92,6 +92,8 @@ HBENCH_SOURCES = [
     "hbench/report.py",
     "hbench/profiles.py",
     "hbench/suites.py",
+    "hbench/textsafe.py",
+    "hbench/workspace.py",
     "hbench/api.py",
     "hbench/cli.py",
     "hbench/__main__.py",

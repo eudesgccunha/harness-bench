@@ -11,6 +11,7 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench import workspace
 from hbench.plugins import PluginError
 from hbench.sandboxes import BUILTIN_TYPES, Sandbox, SandboxError, SandboxSession, sandbox_for
 from test_plugins import installed
@@ -347,13 +348,13 @@ class LifecycleTests(RunTestCase):
 
     def test_every_command_ends_its_step_before_the_engine_looks_at_the_workdir_or_runs_the_next_one(self) -> None:
         events = self.sandbox.events
-        real_collect = hb.collect_changes
+        real_collect = workspace.collect_changes
 
         def collect(baseline: Any) -> Any:
             events.append("collect_changes")
             return real_collect(baseline)
 
-        with mock.patch.object(hb, "collect_changes", collect):
+        with mock.patch.object(workspace, "collect_changes", collect):
             fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
         commands = [i for i, e in enumerate(events) if e.startswith("argv ")]
         self.assertEqual(len(commands), 2)  # the agent, then the hidden tests
