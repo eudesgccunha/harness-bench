@@ -1,6 +1,7 @@
 """The attempt of `suite validate --run`: its order and what a lost container does to it."""
 
 import contextlib
+import os
 import unittest
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,9 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench import attempt
+from hbench.graders import grade_plan
+from hbench.runners import runner_for
 from hbench.sandboxes import SandboxError
 
 
@@ -97,6 +101,94 @@ class ValidateAttemptTests(unittest.TestCase):
         task = {"id": "t", "repo": "repo", "test": "true"}
         with failing_sandbox(destroy=True), self.assertRaisesRegex(SandboxError, "cannot remove"):
             self.attempt(task)
+
+
+class RunAttemptTests(unittest.TestCase):
+    """The interface of `hbench.attempt`, with both adapters."""
+
+    def setUp(self) -> None:
+        self.root = fixtures.tmpdir(self)
+        self.base, work_root, git_root = self.root / "base", self.root / "work", self.root / "git"
+        self.repo, self.solution = self.base / "repo", self.base / "solution"
+        for path in (self.repo, self.solution, work_root, git_root, work_root / "logs"):
+            path.mkdir(parents=True, exist_ok=True)
+        (self.repo / "guard.txt").write_text("ok")
+        (self.solution / "guard.txt").write_text("tampered")
+        self.task = {
+            "id": "t",
+            "repo": "repo",
+            "protected_paths": ["guard.txt"],
+            "graders": [{"type": "diff_constraints", "forbidden": ["guard.txt"]}],
+        }
+        self.beats: list[str] = []
+        self.work_root, self.git_root = work_root, git_root
+
+    def request(self, sandbox: Any, lost: list[str] | None) -> attempt.AttemptRequest:
+        snap = self.work_root / ".trial.protected"
+
+        def snapshot_dir() -> Path:
+            snap.mkdir()
+            return snap
+
+        return attempt.AttemptRequest(
+            task=self.task,
+            base=self.base,
+            tag="trial",
+            session_name="trial",
+            sandbox=sandbox,
+            work_root=self.work_root,
+            git_root=self.git_root,
+            logs_dir=self.work_root / "logs",
+            env=dict(os.environ),
+            secrets=[],
+            grade_plan=grade_plan(self.task),
+            make_judge=lambda: None,
+            snapshot_dir=snapshot_dir,
+            destroy=lambda session: session.destroy(),
+            lost=lost,
+            beat=self.beats.append,
+        )
+
+    def agent(self, command: str) -> attempt.AgentRun:
+        runner = runner_for({"command": ["true"], "parser": "null"})
+        return attempt.AgentRun(
+            runner=runner,
+            command=["sh", "-c", command],
+            env=dict(os.environ),
+            timeout=30,
+            logs_dir=self.work_root / "logs",
+            tag="trial",
+            secrets=[],
+            beat=self.beats.append,
+        )
+
+    def run_attempt(self, change: attempt.Alteration, sandbox: Any = None, lost: list[str] | None = None) -> Any:
+        with fixtures.quiet():
+            return attempt.run_attempt(self.request(sandbox or hb.make_sandbox({}), lost), change)
+
+    def test_both_adapters_have_their_changes_captured_before_the_restore(self) -> None:
+        for change in (attempt.CopySolution(self.solution), self.agent("echo tampered > guard.txt")):
+            with self.subTest(adapter=type(change).__name__):
+                self.assertFalse(self.run_attempt(change).passed)
+                self.assertEqual((self.work_root / "trial" / "guard.txt").read_text(), "ok")
+
+    def test_no_adapter_leaves_the_repo_untouched_and_passing(self) -> None:
+        self.assertTrue(self.run_attempt(attempt.CopySolution(None)).passed)
+        self.assertEqual(self.beats, ["setup", "grade"])
+
+    def test_the_agent_adapter_records_what_the_agent_did(self) -> None:
+        agent = self.agent("echo out; exit 3")
+        self.run_attempt(agent)
+        self.assertEqual((agent.rc, agent.timed_out, agent.stdout), (3, False, "out\n"))
+        self.assertIsNotNone(agent.wall)
+        self.assertEqual(self.beats, ["setup", "agent", "grade"])
+
+    def test_with_a_lost_container_nothing_is_graded(self) -> None:
+        lost: list[str] = []
+        sandbox = FailingSandbox(hb.make_sandbox({}), end_step=1, destroy=False)
+        verdict = self.run_attempt(self.agent("true"), sandbox, lost)
+        self.assertEqual((verdict.passed, verdict.grader_results), (False, []))
+        self.assertEqual(lost, ["container still listed"])
 
 
 if __name__ == "__main__":

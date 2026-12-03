@@ -94,6 +94,8 @@ HBENCH_SOURCES = [
     "hbench/suites.py",
     "hbench/textsafe.py",
     "hbench/execution.py",
+    "hbench/grading.py",
+    "hbench/attempt.py",
     "hbench/workspace.py",
     "hbench/api.py",
     "hbench/cli.py",
