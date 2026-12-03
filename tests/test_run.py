@@ -9,6 +9,7 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import workspace
 from hbench.core.models import INFRA_REASONS, TerminationReason
@@ -609,7 +610,7 @@ class InfraRetryTests(RunTestCase):
             if lost is not None:
                 lost.append("the container could not be shown to be gone")
 
-        with mock.patch.object(hb, "end_step_or_record", container_not_gone):
+        with mock.patch.object(execution, "end_step_or_record", container_not_gone):
             (trial,) = self.run_with("rate-limit")
         self.assertEqual(self.agent_runs(), 1)
         self.assertNotIn("retry ", self.out)

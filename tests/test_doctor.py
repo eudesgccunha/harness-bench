@@ -12,6 +12,7 @@ from unittest import mock
 
 import fake_docker
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import cli
 from hbench.doctor import Check, run_checks
@@ -182,7 +183,7 @@ class DockerChecksTests(DoctorCase):
 
     def test_a_machine_without_docker_fails_the_image_check_with_the_reason(self) -> None:
         self.use_docker()
-        with mock.patch.object(hb, "run_proc", side_effect=FileNotFoundError(2, "No such file or directory")):
+        with mock.patch.object(execution, "run_proc", side_effect=FileNotFoundError(2, "No such file or directory")):
             checks = self.checks()
         self.assertFalse(checks["sandbox"].ok)
         self.assertIn("docker: No such file or directory", checks["sandbox"].detail)

@@ -25,7 +25,7 @@ This table maps the code as it was at `e44c25c`. The test suite and tooling adde
 | Cost (`cost/`) | `computed_cost` (204–212), cost pick in `aggregate.run_cost` (672–679) |
 | Safety (`sandbox/`) | `BASE_ENV`, `base_env`, `validate_config`, `rmtree_inside`, `wrap`, `write_env_file` (220–303); `redact` moved to `hbench/textsafe.py` |
 | Workdir (`sandbox/`) | moved to `hbench/workspace.py`: `prepare_workdir`, `hardened_git`, `make_baseline` (git dir outside the workdir), `snapshot_protected`, `restore_protected`, `save_diff`, `nested_git_entries` |
-| Runner (`runners/`) | `run_proc` (308); `build_cmd` delegates to `hbench.runners.base.build_argv` |
+| Runner (`runners/`) | `run_proc` moved to `hbench/execution.py`; `build_cmd` delegates to `hbench.runners.base.build_argv` |
 | Planner and resume | loop in `cmd_run` (453–546), `done_keys` (412) |
 | Grader (`graders/`) | `grade_trial` runs the task's graders (Phase 3); `collect_changes` feeds `diff_constraints` |
 | Result writing (`sinks/`) | row dict appended to `results.jsonl` (528–540) |
@@ -101,6 +101,7 @@ defense; runners and graders are pure adapters that the engine calls.
 | `hbench/graders/compose.py`, `registry.py` | `compose` (`all`, `any`, `weighted`), `GRADERS`, `grader_for`, `grade_plan` (the graders of a task). |
 | `hbench/suites.py` | Suites as data (Phase 4, [ADR 0008](adr/0008-suites-as-data.md)): `load_suite` validates `suite.json` and keeps every path inside the suite directory, `suite_tasks` expands a suite into engine task dicts (`<suite>/<task>`). The engine's `expand_suites` appends them to `tasks`; `validate_task_behavior` runs the untouched and the solution check through `prepare_workdir` and `run_step`. |
 | `hbench/workspace.py`, `hbench/textsafe.py` | Part of the engine: workdir integrity (fresh copy, hardened git, baseline, protected paths, diff, changes), moved out of `harness_bench.py` with no behavior change. `textsafe` holds `redact` and `safe`. |
+| `hbench/execution.py` | Part of the engine: sandbox wrapper, env file, `run_proc` and the steps of a trial, moved out of `harness_bench.py` with no behavior change. |
 | `hbench/plugins.py` | Entry-point loading with clear `PluginError`s. Only reached for a type that is not built in. |
 
 In `cmd_run`: the runner builds the agent argv and parses usage; `collect_changes` captures the diff right

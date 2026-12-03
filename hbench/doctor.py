@@ -18,6 +18,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from hbench import execution
 from hbench.sandboxes import Sandbox
 from hbench.sandboxes.docker import DockerSandbox
 from hbench.suites import SuiteError
@@ -92,7 +93,7 @@ def _env_check(cfg: Mapping[str, Any], engine: ModuleType) -> Check:
 def _run(engine: ModuleType, argv: list[str], env: Mapping[str, str], cwd: Path | None = None) -> tuple[int, str, str]:
     """`(returncode, stdout, stderr)` of a helper command through the engine's `run_proc`; 127 when it is missing."""
     try:
-        rc, _, out, err = engine.run_proc(argv, cwd, env, PROBE_TIMEOUT_S)
+        rc, _, out, err = execution.run_proc(argv, cwd, env, PROBE_TIMEOUT_S)
     except OSError as e:
         return 127, "", f"{argv[0]}: {e.strerror}"
     return rc, out, err
@@ -196,7 +197,7 @@ def _probe_in_container(
         return Check(check, False, "not checked: the image is not available")
     with tempfile.TemporaryDirectory(prefix="harness-bench-doctor-") as tmp:
         workdir, env_file = Path(tmp), Path(tmp) / "env"
-        engine.write_env_file({}, env_file)
+        execution.write_env_file({}, env_file)
         session = sandbox.create(workdir, f"doctor-{secrets.token_hex(4)}")  # a name of its own per invocation
         try:
             rc, out, err = _run(engine, session.argv([cli, "--version"], env_file), env, workdir)
