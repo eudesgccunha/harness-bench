@@ -18,6 +18,7 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench import execution
 from hbench import cli, report
 from hbench.core.convert import trials_from_rows
 from hbench.core.models import TrialResult
@@ -330,13 +331,13 @@ class SuiteCommandTests(unittest.TestCase):
         marker = self.base / "sandboxed.txt"
         self.cfg["sandbox"] = {"prefix": ["env", f"MARKER={marker}"]}
         calls: list[list[str]] = []
-        real_run_proc = importlib.import_module("harness_bench").run_proc
+        real_run_proc = execution.run_proc
 
         def spy(argv: list[str], *rest: Any) -> Any:
             calls.append(argv)
             return real_run_proc(argv, *rest)
 
-        with mock.patch("harness_bench.run_proc", spy):
+        with mock.patch.object(execution, "run_proc", spy):
             out = self.call("suite", "validate", "--run", "--config", self.write_config(), code=None)
         self.assertIn("fizz/fizzbuzz: ok", out)
         self.assertTrue(calls and all(c[:2] == ["env", f"MARKER={marker}"] for c in calls), calls)

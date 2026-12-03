@@ -10,6 +10,7 @@ from typing import Any, TypeGuard
 from unittest import mock
 
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import workspace
 from hbench.plugins import PluginError
@@ -370,7 +371,10 @@ class LifecycleTests(RunTestCase):
         first = next(i for i, e in enumerate(events) if e.startswith("argv "))
         self.assertEqual(events[first + 1], "end_step")
         self.cfg["output_dir"] = "results-again"
-        with mock.patch.object(hb, "run_proc", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+        with (
+            mock.patch.object(execution, "run_proc", side_effect=RuntimeError("boom")),
+            self.assertRaises(RuntimeError),
+        ):
             fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
         self.assertEqual(events[-2:], ["end_step", "destroy"])
 
@@ -402,10 +406,10 @@ class LifecycleTests(RunTestCase):
         work = fixtures.tmpdir(self)
         session = self.sandbox.create(work, "t")
         with self.assertRaises(SandboxError):
-            hb.run_step(session, "true", dict(os.environ), 30, work / "log", work, work / "env", [])
+            execution.run_step(session, "true", dict(os.environ), 30, work / "log", work, work / "env", [])
 
     def test_the_session_is_destroyed_when_the_agent_step_raises(self) -> None:
-        with mock.patch.object(hb, "run_proc", side_effect=RuntimeError("boom")):
+        with mock.patch.object(execution, "run_proc", side_effect=RuntimeError("boom")):
             with self.assertRaises(RuntimeError):
                 fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
         self.assertEqual(self.sandbox.events.count("destroy"), 1)
@@ -432,7 +436,7 @@ def local_argv(limits: Mapping[str, Any], argv: list[str]) -> list[str]:
 
 
 def run_limited(limits: Mapping[str, Any], code: str, timeout: float = 60) -> tuple[int, bool, str, str]:
-    return hb.run_proc(local_argv(limits, [fixtures.PY, "-c", code]), None, dict(os.environ), timeout)
+    return execution.run_proc(local_argv(limits, [fixtures.PY, "-c", code]), None, dict(os.environ), timeout)
 
 
 class LocalLimitsTests(unittest.TestCase):

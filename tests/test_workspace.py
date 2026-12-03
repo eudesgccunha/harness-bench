@@ -11,6 +11,7 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import textsafe, workspace
 from hbench.graders import Change
@@ -181,31 +182,31 @@ class RmtreeInsideTests(unittest.TestCase):
 class WrapTests(unittest.TestCase):
     def test_without_a_sandbox_returns_argv_unchanged(self) -> None:
         session = hb.make_sandbox({}).create(Path("/w"), "t")
-        self.assertEqual(hb.wrap(session, ["a", "b"], Path("/e")), ["a", "b"])
+        self.assertEqual(execution.wrap(session, ["a", "b"], Path("/e")), ["a", "b"])
 
     def test_prefix_is_formatted_and_prepended(self) -> None:
         cfg = {"sandbox": {"prefix": ["box", "--env-file", "{env_file}", "-v", "{workdir}:/w"]}}
         session = hb.make_sandbox(cfg).create(Path("/w"), "t")
-        self.assertEqual(hb.wrap(session, ["a"], Path("/e")), ["box", "--env-file", "/e", "-v", "/w:/w", "a"])
+        self.assertEqual(execution.wrap(session, ["a"], Path("/e")), ["box", "--env-file", "/e", "-v", "/w:/w", "a"])
 
 
 class WriteEnvFileTests(unittest.TestCase):
     def test_file_is_private_and_skips_host_only_and_multiline_values(self) -> None:
         path = fixtures.tmpdir(self) / "env"
-        hb.write_env_file({"A": "1", "PATH": "/bin", "B": "x\ny", "HOME": "/h"}, path)
+        execution.write_env_file({"A": "1", "PATH": "/bin", "B": "x\ny", "HOME": "/h"}, path)
         self.assertEqual((path.read_text(), path.stat().st_mode & 0o777), ("A=1\n", 0o600))
 
 
 class RunProcTests(unittest.TestCase):
     def test_returns_exit_code_and_streams(self) -> None:
         code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
-        rc, timed_out, out, err = hb.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 30)
+        rc, timed_out, out, err = execution.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 30)
         self.assertEqual((rc, timed_out, out.strip(), err.strip()), (3, False, "out", "err"))
 
     def test_timeout_is_reported_with_partial_output(self) -> None:
         # The child flushes a readiness line before sleeping; 5 s leaves room for slow interpreter start-up.
         code = "import sys, time; print('partial', flush=True); print('e', file=sys.stderr, flush=True); time.sleep(60)"
-        rc, timed_out, out, err = hb.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 5)
+        rc, timed_out, out, err = execution.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 5)
         self.assertEqual((rc, timed_out, out.strip(), err.strip()), (-1, True, "partial", "e"))
 
 
@@ -233,7 +234,7 @@ class ProcessGroupTests(unittest.TestCase):
     def test_a_background_process_does_not_outlive_the_command_nor_hold_it_up(self) -> None:
         marker = fixtures.tmpdir(self) / "bg.txt"
         started = time.time()
-        rc, timed_out, _, _ = hb.run_proc(
+        rc, timed_out, _, _ = execution.run_proc(
             [fixtures.PY, "-c", BACKGROUND_LEADER, str(marker), "exit"], None, os.environ.copy(), 25
         )
         self.assertEqual((rc, timed_out), (0, False))
@@ -243,7 +244,7 @@ class ProcessGroupTests(unittest.TestCase):
     def test_a_leader_reaped_by_someone_else_raises_that_error_not_a_lookup_error(self) -> None:
         with mock.patch.object(os, "waitid", side_effect=ChildProcessError(10, "No child processes")):
             with self.assertRaises(ChildProcessError):
-                hb.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
+                execution.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
 
     def test_the_original_error_survives_when_the_group_is_gone_too(self) -> None:
         with (
@@ -251,11 +252,11 @@ class ProcessGroupTests(unittest.TestCase):
             mock.patch.object(os, "killpg", side_effect=ProcessLookupError),
         ):
             with self.assertRaises(ChildProcessError):
-                hb.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
+                execution.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
 
     def test_a_timeout_kills_the_whole_process_group(self) -> None:
         marker = fixtures.tmpdir(self) / "bg.txt"
-        rc, timed_out, _, _ = hb.run_proc(
+        rc, timed_out, _, _ = execution.run_proc(
             [fixtures.PY, "-c", BACKGROUND_LEADER, str(marker), "sleep"], None, os.environ.copy(), 5
         )
         self.assertEqual((rc, timed_out), (-1, True))
@@ -440,7 +441,9 @@ class RunStepTests(unittest.TestCase):
         work, log = fixtures.tmpdir(self), fixtures.tmpdir(self) / "step.log"
         script = "echo out-supersecret1; echo err-supersecret1 >&2; exit 3"
         session = hb.make_sandbox({}).create(work, "t")
-        step = hb.run_step(session, script, dict(os.environ), 30, log, work, work.parent / "env", ["supersecret1"])
+        step = execution.run_step(
+            session, script, dict(os.environ), 30, log, work, work.parent / "env", ["supersecret1"]
+        )
         self.assertEqual(step, (3, False, "out-***REDACTED***\n", "err-***REDACTED***\n"))
         self.assertEqual(log.read_text(), "out-***REDACTED***\n\n--- stderr ---\nerr-***REDACTED***\n")
 
