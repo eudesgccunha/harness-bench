@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1153,7 +1153,7 @@ def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) 
 
 def aggregate(rows: Iterable[Mapping[str, Any]], cost_source: str) -> list[dict[str, Any]]:
     """Per harness x model entries from legacy rows (the work is done over contract trials)."""
-    return report.aggregate(trials_from_rows(rows), cost_source)
+    return [asdict(entry) for entry in report.aggregate(trials_from_rows(rows), cost_source)]
 
 
 def load_calibration(cfg: Mapping[str, Any], base: Path) -> Calibration | None:
