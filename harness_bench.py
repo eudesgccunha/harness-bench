@@ -36,21 +36,20 @@ from typing import Any
 if sys.version_info < (3, 12):
     sys.exit("Python 3.12+ required")
 
-from hbench import cli, execution, report, textsafe, workspace  # noqa: E402
+from hbench import attempt, cli, execution, report, textsafe, workspace  # noqa: E402
 from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
 from hbench.core.ids import new_run_id, sha256_json, trial_id  # noqa: E402
 from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
 from hbench.termination import classify_agent  # noqa: E402
-from hbench.graders import GRADERS as GRADERS, Change, GradeContext, GradePlan, compose, grade_plan  # noqa: E402
+from hbench.graders import GRADERS as GRADERS, GradePlan, grade_plan  # noqa: E402
 from hbench.results import HEARTBEAT_FILE, Heartbeat, ResumeError, RunWriter, apply_gateway_costs  # noqa: E402
 from hbench.results import locked_append  # noqa: E402
 from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noqa: E402
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
-from hbench.graders.base import LogStep, RunStep, discard_log  # noqa: E402
-from hbench.judge import GatewayJudge, Judge, JudgeError, JudgeVerdict, Rubric  # noqa: E402
+from hbench.judge import GatewayJudge, Judge, JudgeError  # noqa: E402
 from hbench.net import NoRedirect, url_allowed  # noqa: E402
 from hbench.plugins import PluginError, redactor_for  # noqa: E402
 from hbench.runners.base import HarnessRunner, ParseUsage, build_argv  # noqa: E402
@@ -58,7 +57,6 @@ from hbench.sinks import sink_secret_vars, sinks_for  # noqa: E402
 from hbench.sinks.base import Sink  # noqa: E402
 from hbench.sinks.feed import SinkFeed  # noqa: E402
 from hbench.sandboxes import Sandbox, SandboxError, sandbox_for  # noqa: E402
-from hbench.safe_copy import safe_copy_into  # noqa: E402
 from hbench.suites import SUITE_ONLY_KEYS, SUITE_PATH_KEYS, Suite, SuiteError, load_suite, suite_tasks  # noqa: E402
 
 VERSION = "0.0.0"
@@ -214,7 +212,6 @@ JUDGE_KEYS = frozenset({"base_url", "api_key", "model", "timeout", "max_artifact
 JUDGE_TIMEOUT = 120
 JUDGE_MAX_ARTIFACT_BYTES = 200_000
 MAX_JUDGE_REPLY_BYTES = 1_000_000
-MAX_GRADER_LOG_CHARS = 100_000  # one write of a grader log, after redaction
 
 
 def uses_judge(cfg: Mapping[str, Any]) -> bool:
@@ -351,13 +348,6 @@ def require_sandbox(cfg: Mapping[str, Any], allow_unsandboxed: bool) -> None:
         )
 
 
-def rmtree_inside(path: Path | str, root: Path | str) -> None:
-    path, root = Path(path).resolve(), Path(root).resolve()
-    if path == root or not path.is_relative_to(root):
-        raise RuntimeError(f"refusing to delete {path}: outside {root}")
-    shutil.rmtree(path, ignore_errors=True)
-
-
 # ---------------------------------------------------------------- run
 
 
@@ -413,93 +403,6 @@ def holds_token(directory: Path, token: object) -> bool:
         return False
 
 
-def grader_logger(logs_dir: Path, tag: str, secrets: Iterable[str]) -> Callable[[str], LogStep]:
-    """`log_for(stem)` for `grade_trial`: a `LogStep` that appends redacted text to `<tag>.<stem>.log` in `logs_dir`.
-    The file starts empty for each trial. This is the only place a judge's `reason` is ever written."""
-    secret_list = list(secrets)
-
-    def log_for(stem: str) -> LogStep:
-        path = logs_dir / f"{tag}.{textsafe.safe(stem)}.log"
-        path.unlink(missing_ok=True)
-
-        def log(text: str) -> None:
-            clean = textsafe.redact(
-                text, secret_list
-            )  # redact the whole text first, then cut: no secret is cut in half
-            if len(clean) > MAX_GRADER_LOG_CHARS:
-                clean = clean[:MAX_GRADER_LOG_CHARS] + "\n[log cut]\n"
-            with path.open("a") as f:
-                f.write(clean)
-
-        return log
-
-    return log_for
-
-
-def note_judge_failure(infra: list[TerminationReason]) -> None:
-    if TerminationReason.GRADER_ERROR not in infra:
-        infra.append(TerminationReason.GRADER_ERROR)
-
-
-class _JudgeWatch:
-    """A judge that reports its `JudgeError`s to `infra`, also when the grader that asked handles them itself."""
-
-    def __init__(self, judge: Judge, infra: list[TerminationReason]) -> None:
-        self.model = judge.model
-        self._judge = judge
-        self._infra = infra
-
-    def score(self, rubric: Rubric, artifact: str) -> JudgeVerdict:
-        try:
-            return self._judge.score(rubric, artifact)
-        except JudgeError:
-            note_judge_failure(self._infra)
-            raise
-
-
-def grade_trial(
-    plan: GradePlan,
-    task: Mapping[str, Any],
-    base: Path,
-    workdir: Path,
-    changes: tuple[Change, ...],
-    run_for: Callable[[str], RunStep],
-    judge: Judge | None = None,
-    log_for: Callable[[str], LogStep] | None = None,
-    infra: list[TerminationReason] | None = None,
-) -> tuple[bool, list[GraderResult]]:
-    """Run the task's graders over the finished workdir and compose them: `(passed, results)`.
-
-    `run_for(prefix)` gives a grader its `run`: the engine's `run_step`, with log names starting at `prefix`.
-    `log_for(stem)` gives it a redacted log file (none: the text is dropped) and `judge` the LLM judge of the run.
-    A grader that raises fails (only its exception type is printed, since the message may hold agent output).
-    When the judge fails (`JudgeError`, also the one a grader handles itself) and `infra` is given, `GRADER_ERROR` is
-    appended to it: the grader is still counted as failed, but the trial is the infrastructure's, not the agent's."""
-    results = []
-    if infra is not None and judge is not None:
-        judge = _JudgeWatch(judge, infra)
-    for index, grader in enumerate(plan.graders):
-        prefix = "" if grader.name == "hidden_tests" else f"grader-{index}-"
-        ctx = GradeContext(
-            workdir=workdir,
-            task=task,
-            base=base,
-            changes=changes,
-            run=run_for(prefix),
-            log=log_for(f"grader-{index}-{grader.name}") if log_for else discard_log,
-            judge=judge,
-        )
-        try:
-            results.append(grader.grade(ctx))
-        except Exception as e:
-            if infra is not None and isinstance(e, JudgeError):
-                note_judge_failure(infra)
-            print(f"warning: grader {grader.name} failed with {type(e).__name__}; counted as failed")
-            results.append(GraderResult(grader=grader.name, grader_version=grader.version, passed=False, score=0.0))
-    passed, _ = compose(results, plan.mode, plan.weights, plan.threshold)
-    return passed, results
-
-
 def stable_task(task: Mapping[str, Any]) -> dict[str, Any]:
     """`task` as it enters the hash of a run. A suite task's directories are relative to its suite directory, so the
     hash does not depend on the checkout path. A git URL stays as it is."""
@@ -550,40 +453,34 @@ def run_task_attempt(
     tag: str,
     solution: Path | None,
 ) -> bool:
-    """One trial of `task` the way `run` does it (workdir, setup, baseline, protected paths, graders), with the files
-    of `solution` copied over the repo in place of an agent. Whether the graders passed."""
+    """One attempt at `task` the way `run` makes it, with the files of `solution` copied over the repo in place of an
+    agent. Whether the graders passed. A sandbox failure is raised."""
     logs_dir = work_root / "logs"
     logs_dir.mkdir(exist_ok=True)
-    workdir = work_root / tag
-    rmtree_inside(workdir, work_root)  # a leftover of a crashed validation
-    workspace.prepare_workdir(task, base, workdir)
-    env = base_env(cfg)
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
-    session = make_sandbox(cfg).create(workdir, textsafe.safe(tag))
-    try:
-        run_for = execution.step_runner(session, logs_dir, tag, workdir, work_root / f".{tag}.env", secrets, env)
-        if task.get("setup"):
-            run_for("")(task["setup"], task.get("setup_timeout", 900), "setup")
-        git_dir = git_root / f"{tag}.git"
-        baseline = workspace.make_baseline(workdir, git_dir)
-        snap = Path(tempfile.mkdtemp(prefix=f".{tag}.protected-", dir=work_root))
-        workspace.snapshot_protected(task, workdir, snap)
-        if solution is not None:
-            safe_copy_into(
-                solution, workdir, ignore=workspace.PYCACHE
-            )  # never through a link the repo left in the workdir
-        changes = workspace.collect_changes(baseline)
-        rmtree_inside(git_dir, git_root)
-        workspace.restore_protected(task, workdir, snap)
-        rmtree_inside(snap, work_root)
-        with_task = {**cfg, "tasks": [task]}
-        judge = make_judge(with_task, secrets, load_redactor(cfg["judge"]) if uses_judge(with_task) else None)
-        passed, _ = grade_trial(
-            grade_plan(task), task, base, workdir, changes, run_for, judge, grader_logger(logs_dir, tag, secrets)
-        )
-    finally:
-        session.destroy()
-    rmtree_inside(workdir, work_root)
+    with_task = {**cfg, "tasks": [task]}
+    request = attempt.AttemptRequest(
+        task=task,
+        base=base,
+        tag=tag,
+        session_name=textsafe.safe(tag),
+        sandbox=make_sandbox(cfg),
+        work_root=work_root,
+        git_root=git_root,
+        logs_dir=logs_dir,
+        env=base_env(cfg),
+        secrets=secrets,
+        grade_plan=grade_plan(task),
+        make_judge=lambda: make_judge(
+            with_task, secrets, load_redactor(cfg["judge"]) if uses_judge(with_task) else None
+        ),
+        snapshot_dir=lambda: Path(tempfile.mkdtemp(prefix=f".{tag}.protected-", dir=work_root)),
+        destroy=lambda session: session.destroy(),
+        lost=None,
+        beat=lambda phase: None,
+    )
+    passed = attempt.run_attempt(request, attempt.CopySolution(solution)).passed
+    workspace.rmtree_inside(request.workdir, work_root)
     return passed
 
 
@@ -728,7 +625,7 @@ def discard_leftovers(heartbeat_path: Path) -> None:
         path = Path(value) if isinstance(value, str) else None
         owned = path and path.name.startswith(prefix) and path.parent.resolve() == tmp.resolve()
         if owned and path and not path.is_symlink() and holds_token(path, data.get(f"{key}_token")):
-            rmtree_inside(path, tmp)
+            workspace.rmtree_inside(path, tmp)
 
 
 def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
@@ -900,14 +797,11 @@ def _trial_tag(planned: _Planned) -> str:
 
 
 def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
-    """One attempt at a trial: workdir, setup, baseline, agent, audit diff, protected paths, graders. The attempt's
-    sandbox session is always destroyed."""
+    """One attempt at a trial (`hbench.attempt`, with the agent) and its legacy row."""
     task, h, hname, model, rep = planned.task, planned.harness, planned.hname, planned.model, planned.rep
     runner, price = planned.runner, planned.price
     cmd = runner.command(model, task["prompt"])
-    m.heartbeat.beat(tid, "setup")
     tag = _trial_tag(planned)
-    workdir = m.work_root / tag
     run_tag = f"bench-{datetime.now().strftime('%Y%m%d%H%M%S')}-{tag}"
     cmd_env = base_env(m.cfg)
     # Pi/OpenCode/Codex send BENCH_TAG as x-litellm-tags; the ids let a harness config send them as headers too
@@ -915,108 +809,61 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
     harness_env = {k: expand_env(v).replace("{run_tag}", run_tag) for k, v in h.get("env", {}).items()}
     agent_env.update(harness_env)
     secrets = list(m.secrets) + [v for v in harness_env.values() if v != run_tag]
-    if workdir.exists():
-        rmtree_inside(workdir, m.work_root)
-    workspace.prepare_workdir(task, m.base, workdir)
-    env_file = m.work_root / f".{tag}.env"
-    env_file.unlink(missing_ok=True)  # the env file of a killed run holds secrets
-    rc: int | None = None
-    timed_out = False
-    stdout = stderr = ""
-    t0 = time.time()
-    wall: float | None = None
-    usage = empty_usage()
-    parse_ok = False
-    passed = False
-    grader_results: list[GraderResult] = []
-    infra: list[TerminationReason] = []  # what the grading reports as the infrastructure's fault
-    container_failed = False
+
+    def beat(phase: str) -> None:
+        m.heartbeat.beat(tid, phase)
+
+    def snapshot_dir() -> Path:
+        snap = m.work_root / f".{tag}.protected"
+        if snap.exists():
+            workspace.rmtree_inside(snap, m.work_root)
+        snap.mkdir()
+        return snap
+
+    agent = attempt.AgentRun(
+        runner=runner,
+        command=cmd,
+        env=agent_env,
+        timeout=task.get("timeout", m.cfg.get("timeout", 1800)),
+        logs_dir=m.logs_dir,
+        tag=tag,
+        secrets=secrets,
+        beat=beat,
+    )
     lost: list[str] = []  # why a step's container could not be shown to be gone: the trial then fails closed
+    verdict = attempt.AttemptVerdict()
+    container_failed = False
     try:
-        session = m.sandbox.create(workdir, tid)
-        try:
-            if task.get("setup"):
-                execution.run_step(
-                    session,
-                    task["setup"],
-                    cmd_env,
-                    task.get("setup_timeout", 900),
-                    m.logs_dir / f"{tag}.setup.log",
-                    workdir,
-                    env_file,
-                    secrets,
-                    lost,
-                )
-            runner.prepare(workdir)
-            git_dir = m.git_root / f"{tag}.git"
-            baseline = workspace.make_baseline(workdir, git_dir)
-            snap = m.work_root / f".{tag}.protected"
-            if snap.exists():
-                rmtree_inside(snap, m.work_root)
-            snap.mkdir()
-            workspace.snapshot_protected(task, workdir, snap)
-
-            print(f"run   {tag}", flush=True)
-            m.heartbeat.beat(tid, "agent")
-            t0 = time.time()
-            execution.write_env_file(agent_env, env_file)
-            try:
-                rc, timed_out, stdout, stderr = execution.run_proc(
-                    execution.wrap(session, cmd, env_file),
-                    workdir,
-                    agent_env,
-                    task.get("timeout", m.cfg.get("timeout", 1800)),
-                )
-            finally:
-                env_file.unlink(missing_ok=True)
-                execution.end_step_or_record(
-                    session, lost
-                )  # the agent's container must be gone before anything reads the workdir
-            wall = time.time() - t0
-            (m.logs_dir / f"{tag}.agent.jsonl").write_text(textsafe.redact(stdout, secrets))
-            (m.logs_dir / f"{tag}.agent.stderr").write_text(textsafe.redact(stderr, secrets))
-
-            parsed = runner.parse_usage(stdout)
-            parse_ok = parsed is not None
-            usage = parsed or empty_usage()
-
-            # Captured before the protected paths are restored: an edit there must still count as a change.
-            changes = workspace.UNKNOWN_CHANGES if lost else workspace.collect_changes(baseline)
-            workspace.save_diff(baseline, m.logs_dir / f"{tag}.diff", secrets=secrets)
-            rmtree_inside(git_dir, m.git_root)
-            workspace.restore_protected(task, workdir, snap)
-            rmtree_inside(snap, m.work_root)
-
-            run_for = execution.step_runner(session, m.logs_dir, tag, workdir, env_file, secrets, cmd_env, lost)
-
-            m.heartbeat.beat(tid, "grade")
-            judge = make_judge(m.cfg, secrets, m.redactor)
-            if not lost:  # a container that may still write to the workdir is never graded
-                passed, grader_results = grade_trial(
-                    m.plans[task["id"]],
-                    task,
-                    m.base,
-                    workdir,
-                    changes,
-                    run_for,
-                    judge,
-                    grader_logger(m.logs_dir, tag, secrets),
-                    infra,
-                )
-            passed = passed and not lost  # also when it was a grader's own container
-        finally:
-            execution.destroy_or_warn(session, tag)
+        request = attempt.AttemptRequest(
+            task=task,
+            base=m.base,
+            tag=tag,
+            session_name=tid,
+            sandbox=m.sandbox,
+            work_root=m.work_root,
+            git_root=m.git_root,
+            logs_dir=m.logs_dir,
+            env=cmd_env,
+            secrets=secrets,
+            grade_plan=m.plans[task["id"]],
+            make_judge=lambda: make_judge(m.cfg, secrets, m.redactor),
+            snapshot_dir=snapshot_dir,
+            destroy=lambda session: execution.destroy_or_warn(session, tag),
+            lost=lost,
+            beat=beat,
+        )
+        verdict = attempt.run_attempt(request, agent)
     except SandboxError as e:  # the sandbox failed inside this trial (not its config, which `make_sandbox` checks)
         print(f"warning: {tag}: the sandbox failed: {textsafe.redact(str(e), secrets)}")
         container_failed = True
-        passed = False
-    if wall is None:
-        wall = time.time() - t0
+    passed, grader_results, infra = verdict.passed, verdict.grader_results, verdict.infra
+    rc, timed_out, t0, usage, parse_ok = agent.rc, agent.timed_out, agent.started, agent.usage, agent.parse_ok
+    wall = time.time() - t0 if agent.wall is None else agent.wall
     test_to = any(r.timed_out for r in grader_results)
     if container_failed:
         reason = TerminationReason.CONTAINER_START
     elif rc is not None and (rc != 0 or timed_out):
-        reason = classify_agent_end(runner, rc, timed_out, stdout, stderr)
+        reason = classify_agent_end(runner, rc, timed_out, agent.stdout, agent.stderr)
     elif infra and not test_to:  # a hidden test that timed out stays a timeout
         reason = infra[0]
     else:
@@ -1090,7 +937,7 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
     else:  # another worker recorded this very trial first (an orchestrator retry): its record counts
         print(f"skip  {tag} (already recorded)", flush=True)
     if not m.keep:
-        rmtree_inside(workdir, m.work_root)
+        workspace.rmtree_inside(workdir, m.work_root)
     return stored
 
 

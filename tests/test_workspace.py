@@ -11,9 +11,10 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench import workspace
 from hbench import execution
 import harness_bench as hb
-from hbench import textsafe, workspace
+from hbench import textsafe
 from hbench.graders import Change
 from hbench.graders.diff_constraints import DiffConstraintsGrader
 
@@ -163,19 +164,19 @@ class RmtreeInsideTests(unittest.TestCase):
         root = fixtures.tmpdir(self)
         child = root / "child"
         child.mkdir()
-        hb.rmtree_inside(child, root)
+        workspace.rmtree_inside(child, root)
         self.assertFalse(child.exists())
 
     def test_refuses_the_root_itself(self) -> None:
         root = fixtures.tmpdir(self)
         with self.assertRaises(RuntimeError):
-            hb.rmtree_inside(root, root)
+            workspace.rmtree_inside(root, root)
         self.assertTrue(root.exists())
 
     def test_refuses_a_path_outside_root(self) -> None:
         root, other = fixtures.tmpdir(self), fixtures.tmpdir(self)
         with self.assertRaises(RuntimeError):
-            hb.rmtree_inside(other, root)
+            workspace.rmtree_inside(other, root)
         self.assertTrue(other.exists())
 
 

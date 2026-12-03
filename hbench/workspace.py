@@ -322,3 +322,10 @@ def collect_changes(baseline: Baseline) -> tuple[Change, ...]:
         return parse_numstat(p.stdout) if p.returncode == 0 else UNKNOWN_CHANGES
     except (GitError, subprocess.SubprocessError, OSError, ValueError):
         return UNKNOWN_CHANGES
+
+
+def rmtree_inside(path: Path | str, root: Path | str) -> None:
+    path, root = Path(path).resolve(), Path(root).resolve()
+    if path == root or not path.is_relative_to(root):
+        raise RuntimeError(f"refusing to delete {path}: outside {root}")
+    shutil.rmtree(path, ignore_errors=True)

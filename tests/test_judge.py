@@ -14,6 +14,7 @@ from unittest import mock
 
 import fake_litellm
 import fixtures
+from hbench import grading
 import harness_bench as hb
 from hbench.calibration import Calibration, write_calibration
 from hbench.graders._files import resolve_artifact
@@ -513,7 +514,7 @@ class JudgePostTests(JudgeServerCase):
 class GraderLoggerTests(unittest.TestCase):
     def test_the_log_is_redacted_whole_and_then_cut(self) -> None:
         logs, secret = fixtures.tmpdir(self), fixtures.fake_secret("grader-log")
-        log = hb.grader_logger(logs, "tag", [secret])("g")
+        log = grading.grader_logger(logs, "tag", [secret])("g")
         log("reason: " + secret + "\n")
         text = (logs / "tag.g.log").read_text()
         self.assertIn("***REDACTED***", text)
@@ -521,16 +522,16 @@ class GraderLoggerTests(unittest.TestCase):
 
     def test_a_secret_that_straddles_the_cut_leaves_no_fragment(self) -> None:
         logs, secret = fixtures.tmpdir(self), fixtures.fake_secret("straddle")
-        with mock.patch.object(hb, "MAX_GRADER_LOG_CHARS", 20):
-            hb.grader_logger(logs, "tag", [secret])("g")("x" * 15 + secret)
+        with mock.patch.object(grading, "MAX_GRADER_LOG_CHARS", 20):
+            grading.grader_logger(logs, "tag", [secret])("g")("x" * 15 + secret)
         text = (logs / "tag.g.log").read_text()
         self.assertNotIn(secret[:3], text)
         self.assertTrue(text.endswith("[log cut]\n"))
 
     def test_a_new_trial_starts_with_an_empty_log(self) -> None:
         logs = fixtures.tmpdir(self)
-        hb.grader_logger(logs, "tag", [])("g")("old\n")
-        hb.grader_logger(logs, "tag", [])("g")
+        grading.grader_logger(logs, "tag", [])("g")("old\n")
+        grading.grader_logger(logs, "tag", [])("g")
         self.assertFalse((logs / "tag.g.log").exists())
 
 

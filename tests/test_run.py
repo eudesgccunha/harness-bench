@@ -9,6 +9,7 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench import grading
 from hbench import execution
 import harness_bench as hb
 from hbench import workspace
@@ -707,8 +708,8 @@ class GradeTrialInfraTests(unittest.TestCase):
         judge.score.side_effect = JudgeError("x")
         plan = mock.Mock(graders=[Grader()], mode="all", weights=None, threshold=None)
         infra: list[TerminationReason] = []
-        with mock.patch.object(hb, "compose", return_value=(False, None)), fixtures.quiet():
-            passed, results = hb.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
+        with mock.patch.object(grading, "compose", return_value=(False, None)), fixtures.quiet():
+            passed, results = grading.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
         self.assertEqual(
             (passed, [r.passed for r in results], infra), (False, [False], [TerminationReason.GRADER_ERROR])
         )

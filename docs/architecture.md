@@ -99,9 +99,10 @@ defense; runners and graders are pure adapters that the engine calls.
 | `hbench/graders/base.py` | `Grader` protocol, `GradeContext` (with the injected `run`), `Change`, `parse_score`. |
 | `hbench/graders/{hidden_tests,command,diff_constraints}.py` | The bundled graders. |
 | `hbench/graders/compose.py`, `registry.py` | `compose` (`all`, `any`, `weighted`), `GRADERS`, `grader_for`, `grade_plan` (the graders of a task). |
-| `hbench/suites.py` | Suites as data (Phase 4, [ADR 0008](adr/0008-suites-as-data.md)): `load_suite` validates `suite.json` and keeps every path inside the suite directory, `suite_tasks` expands a suite into engine task dicts (`<suite>/<task>`). The engine's `expand_suites` appends them to `tasks`; `validate_task_behavior` runs the untouched and the solution check through `prepare_workdir` and `run_step`. |
+| `hbench/suites.py` | Suites as data (Phase 4, [ADR 0008](adr/0008-suites-as-data.md)): `load_suite` validates `suite.json` and keeps every path inside the suite directory, `suite_tasks` expands a suite into engine task dicts (`<suite>/<task>`). The engine's `expand_suites` appends them to `tasks`; `validate_task_behavior` runs the untouched and the solution check through `hbench.attempt`. |
 | `hbench/workspace.py`, `hbench/textsafe.py` | Part of the engine: workdir integrity (fresh copy, hardened git, baseline, protected paths, diff, changes), moved out of `harness_bench.py` with no behavior change. `textsafe` holds `redact` and `safe`. |
 | `hbench/execution.py` | Part of the engine: sandbox wrapper, env file, `run_proc` and the steps of a trial, moved out of `harness_bench.py` with no behavior change. |
+| `hbench/attempt.py`, `hbench/grading.py` | Part of the engine: `run_attempt` holds the order of one attempt for `run` and `suite validate --run`; the two differ only in the adapter that changes the workdir and in what the caller passes (lost containers, session destroy, snapshot dir). |
 | `hbench/plugins.py` | Entry-point loading with clear `PluginError`s. Only reached for a type that is not built in. |
 
 In `cmd_run`: the runner builds the agent argv and parses usage; `collect_changes` captures the diff right
