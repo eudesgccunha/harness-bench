@@ -142,7 +142,7 @@ apply to every sandbox the same way.
 | `hbench/sandboxes/__init__.py` | `sandbox_for(cfg, run, env)`: the built-in type of `sandbox.type`, else a plugin of `harness_bench.sandboxes`. |
 | `hbench/results.py` | `RunWriter.open_existing`, `finished_trial_ids`, an `fsync` after each trial; `Heartbeat` (a daemon thread rewrites `heartbeat.json` every 30 s) and `heartbeat_is_live`. |
 | `hbench/doctor.py` | The checks behind `python3 -m hbench doctor`. |
-| `harness_bench.py` | `run_proc` kills the process group of every command; `_run_matrix` plans the trials, `_run_trial` runs one with its own session (destroyed in a `finally`); `open_resumed_run`, `restore_legacy_rows` and `discard_leftovers` are the resume path. |
+| `harness_bench.py` | `run_proc` (now in `hbench/execution.py`) kills the process group of every command; `_run_matrix` plans the trials, `_run_trial` runs one with its own session (destroyed in a `finally`); `open_resumed_run`, `restore_legacy_rows` and `discard_leftovers` are the resume path. |
 
 Order of the two result files for a trial: `trials.jsonl` first (flushed to disk), then the legacy row of `results.jsonl`;
 resume rewrites the legacy row of a trial that has none (`row_from_trial`). Contract 1.3.0 adds `RunInfo.sandbox`.
