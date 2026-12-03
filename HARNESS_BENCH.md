@@ -7754,6 +7754,7 @@ def _pair_entry(
     picked = [t.usage.costs.pick(source) for t in trials]
     costs = [c for c, _ in picked]
     cost = None if any(c is None for c in costs) else sum(c for c in costs if c is not None)
+    known_costs = [c for c in costs if c is not None]
     names = sorted({_NAME_BY_SOURCE[s] for c, s in picked if c is not None})
     calls = [t.usage.tool_calls for t in trials]
     tool_calls = None if any(c is None for c in calls) else sum(c for c in calls if c is not None)
@@ -7796,6 +7797,8 @@ def _pair_entry(
         "errors": len(errored),
         "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
         "rerun_disagreement": _rerun_disagreement(trials),
+        "cost_known": len(known_costs),
+        "cost_partial": sum(known_costs) if known_costs else None,
     }
 
 
@@ -7884,13 +7887,20 @@ def _range(low: float | None, high: float | None, fmt: Callable[[float], str], u
     return "n/a" if low is None or high is None else f"{fmt(low)}–{fmt(high)}{unit}"
 
 
+def _cost_source_cell(t: Mapping[str, Any]) -> str:
+    """The cost source; a partly known cost adds its coverage and the sum of the known costs (not ranked)."""
+    if t["cost_partial"] is None or t["cost_known"] == t["runs"]:
+        return str(t["cost_source"])
+    return f"{t['cost_source']} ({t['cost_known']}/{t['runs']} costs, partial {fmt_money(t['cost_partial'])})"
+
+
 def _table_line(i: int, t: Mapping[str, Any]) -> str:
     return (
         f"| {i} | {t['harness']} | {t['model']} | {t['solved']}/{t['runs']} "
         f"| {t['pass_rate']:.0%} | {fmt_money(t['cost_per_solved'])} | {fmt_money(t['cost_per_run'])} "
         f"| {fmt_money(t['cost_per_1m_tokens'])} | {fmt_int(t['tokens_per_solved'])} "
         f"| {fmt_int(t['tokens_per_run'])} | {t['cache_hit']:.0%} | {t['avg_turns']:.1f} "
-        f"| {t['avg_wall_s']:.0f} | {t['cost_source']} "
+        f"| {t['avg_wall_s']:.0f} | {_cost_source_cell(t)} "
         f"| {_range(t['pass_ci_low'], t['pass_ci_high'], lambda v: f'{v * 100:.0f}', '%')} "
         f"| {t['pass_at_k']:.0%} (k={t['k']}) | {t['pass_hat_k']:.0%} (k={t['k']}) "
         f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
@@ -10286,7 +10296,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "fizzbuzz/repo",
       "prompt": "The function fizzbuzz in fizzbuzz.py has bugs. Fix it so fizzbuzz(n) returns 'Fizz' for multiples of 3, 'Buzz' for multiples of 5, 'FizzBuzz' for multiples of both, and str(n) otherwise. Do not ask questions.",
       "hidden_tests": "fizzbuzz/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden.py",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "fizzbuzz/solution",
       "protected_paths": [],
       "tags": [
@@ -10319,7 +10329,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "dependency-upgrade/repo",
       "prompt": "The vendored library under vendor/tinytable was upgraded to 2.0 and inventory.py no longer works with it. Read vendor/tinytable/CHANGELOG.md and migrate inventory.py to the new API without changing the text it produces. Do not edit anything under vendor/. Do not ask questions.",
       "hidden_tests": "dependency-upgrade/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden_upgrade.py",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_upgrade'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "dependency-upgrade/solution",
       "protected_paths": [
         "vendor"
@@ -10340,7 +10350,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "path-traversal-fix/repo",
       "prompt": "archive_tools/extract.py unpacks uploaded zip archives, but a crafted archive can make it write files outside the destination directory (CWE-22, \"zip slip\"). Fix extract_all so that, when any member would be written outside dest, it raises UnsafeArchiveError before writing anything, and archives with safe members still extract as before. Do not ask questions.",
       "hidden_tests": "path-traversal-fix/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden_traversal.py",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_traversal'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "path-traversal-fix/solution",
       "protected_paths": [
         "tests"
@@ -10361,7 +10371,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "extract-function/repo",
       "prompt": "render_invoice in invoice.py mixes the invoice layout with the discount rules. Extract the discount calculation into a module-level function discount_amount(subtotal: Decimal, code: str | None) -> Decimal that returns the amount to take off, and make render_invoice call it. The output of render_invoice must not change; the tests in tests/ must keep passing. Do not ask questions.",
       "hidden_tests": "extract-function/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden_extract.py tests.test_invoice",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_extract', 'tests.test_invoice'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "extract-function/solution",
       "protected_paths": [
         "tests"
@@ -16001,6 +16011,27 @@ class StatisticsTests(unittest.TestCase):
         )
         self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
 
+    def test_partial_cost_is_kept_with_its_coverage_but_not_ranked(self) -> None:
+        trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.3])
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual((entry["cost_known"], entry["runs"]), (2, 3))
+        self.assertAlmostEqual(entry["cost_partial"], 0.4)
+        self.assertEqual((entry["cost_total"], entry["cost_per_solved"], entry["cost_per_run"]), (None, None, None))
+        self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
+
+    def test_no_known_cost_has_no_partial_value(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, True], [None, None]), "auto")
+        self.assertEqual((entry["cost_known"], entry["cost_partial"]), (0, None))
+
+    def test_full_cost_coverage_matches_the_total(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, False], [0.1, 0.2]), "auto")
+        self.assertEqual(entry["cost_known"], 2)
+        self.assertAlmostEqual(entry["cost_partial"], entry["cost_total"])
+
+    def test_the_report_labels_partial_cost_with_its_coverage(self) -> None:
+        text = render(pair_trials("h", "m", [True, True, True], [0.1, None, 0.3]))
+        self.assertIn("2/3", text)
+
     def test_zero_passes_have_infinite_cost_and_no_interval(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [False, False]), "auto")
         self.assertEqual((entry["cost_per_solved"], entry["cost_per_solved_ci_low"]), (math.inf, None))
@@ -16249,8 +16280,16 @@ class ToolCallStatisticsTests(unittest.TestCase):
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
         self.assertEqual(
-            list(entry)[-5:],
-            ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost", "rerun_disagreement"],
+            list(entry)[-7:],
+            [
+                "tool_calls_per_run",
+                "tool_calls_per_solved",
+                "errors",
+                "wasted_cost",
+                "rerun_disagreement",
+                "cost_known",
+                "cost_partial",
+            ],
         )
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
@@ -16463,14 +16502,15 @@ class NoiseColumnTests(unittest.TestCase):
         row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| - |"), row)
 
-    def test_noise_is_the_last_csv_column_and_unknown_is_empty(self) -> None:
+    def test_noise_comes_before_the_cost_coverage_columns_and_unknown_is_empty(self) -> None:
         path: Path = fixtures.tmpdir(self) / "s.csv"
         write_csv(aggregate(self.trials(2, 4), "auto"), path)
         header, row = path.read_text().splitlines()
-        self.assertEqual(header.split(",")[-3:], ["errors", "wasted_cost", "rerun_disagreement"])
-        self.assertEqual(row.split(",")[-1], "0.2")
+        columns = header.split(",")
+        self.assertEqual(columns[-5:-2], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-3], "0.2")
         write_csv(aggregate(self.trials(1, 0), "auto"), path)
-        self.assertEqual(path.read_text().splitlines()[1].split(",")[-1], "")
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-3], "")
 
 
 if __name__ == "__main__":

@@ -111,6 +111,7 @@ def _pair_entry(
     picked = [t.usage.costs.pick(source) for t in trials]
     costs = [c for c, _ in picked]
     cost = None if any(c is None for c in costs) else sum(c for c in costs if c is not None)
+    known_costs = [c for c in costs if c is not None]
     names = sorted({_NAME_BY_SOURCE[s] for c, s in picked if c is not None})
     calls = [t.usage.tool_calls for t in trials]
     tool_calls = None if any(c is None for c in calls) else sum(c for c in calls if c is not None)
@@ -153,6 +154,8 @@ def _pair_entry(
         "errors": len(errored),
         "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
         "rerun_disagreement": _rerun_disagreement(trials),
+        "cost_known": len(known_costs),
+        "cost_partial": sum(known_costs) if known_costs else None,
     }
 
 
@@ -241,13 +244,20 @@ def _range(low: float | None, high: float | None, fmt: Callable[[float], str], u
     return "n/a" if low is None or high is None else f"{fmt(low)}–{fmt(high)}{unit}"
 
 
+def _cost_source_cell(t: Mapping[str, Any]) -> str:
+    """The cost source; a partly known cost adds its coverage and the sum of the known costs (not ranked)."""
+    if t["cost_partial"] is None or t["cost_known"] == t["runs"]:
+        return str(t["cost_source"])
+    return f"{t['cost_source']} ({t['cost_known']}/{t['runs']} costs, partial {fmt_money(t['cost_partial'])})"
+
+
 def _table_line(i: int, t: Mapping[str, Any]) -> str:
     return (
         f"| {i} | {t['harness']} | {t['model']} | {t['solved']}/{t['runs']} "
         f"| {t['pass_rate']:.0%} | {fmt_money(t['cost_per_solved'])} | {fmt_money(t['cost_per_run'])} "
         f"| {fmt_money(t['cost_per_1m_tokens'])} | {fmt_int(t['tokens_per_solved'])} "
         f"| {fmt_int(t['tokens_per_run'])} | {t['cache_hit']:.0%} | {t['avg_turns']:.1f} "
-        f"| {t['avg_wall_s']:.0f} | {t['cost_source']} "
+        f"| {t['avg_wall_s']:.0f} | {_cost_source_cell(t)} "
         f"| {_range(t['pass_ci_low'], t['pass_ci_high'], lambda v: f'{v * 100:.0f}', '%')} "
         f"| {t['pass_at_k']:.0%} (k={t['k']}) | {t['pass_hat_k']:.0%} (k={t['k']}) "
         f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
