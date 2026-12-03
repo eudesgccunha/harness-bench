@@ -31,6 +31,7 @@ from hbench.results import ResumeError, read_run
 from hbench.sinks.feed import SinkFeed
 from hbench.stats import DEFAULT_NOISE_MARGIN_PP
 from hbench.suites import Suite, SuiteError, load_suite, suite_label, suite_tasks
+from hbench.textsafe import redact
 
 MAX_SPEC_BYTES = 64 * 1024  # a spec is a few hundred bytes; a bigger input is not one
 
@@ -438,7 +439,7 @@ def _export(args: argparse.Namespace) -> None:
     if not sinks:
         sys.exit("export: the config has no sinks")
     secrets = [os.environ.get(v, "") for v in engine.spend_key_vars(cfg)]
-    feed = SinkFeed(sinks, lambda message: print(engine.redact(message, secrets), file=sys.stderr))
+    feed = SinkFeed(sinks, lambda message: print(redact(message, secrets), file=sys.stderr))
     feed.open(info)
     for trial in trials:
         feed.write(trial)

@@ -12,6 +12,7 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench import textsafe, workspace
 from hbench.graders import Change
 from hbench.graders.diff_constraints import DiffConstraintsGrader
 
@@ -128,13 +129,13 @@ class ValidateConfigTests(unittest.TestCase):
 
 class SafeNameAndRedactTests(unittest.TestCase):
     def test_safe_replaces_separators_and_strips_leading_dots(self) -> None:
-        self.assertEqual(hb.safe("../a/b c"), "_a_b_c")
+        self.assertEqual(textsafe.safe("../a/b c"), "_a_b_c")
 
     def test_safe_never_returns_empty(self) -> None:
-        self.assertEqual(hb.safe("..."), "_")
+        self.assertEqual(textsafe.safe("..."), "_")
 
     def test_redact_hides_long_secrets_only(self) -> None:
-        text = hb.redact("value=hunter2-hunter2 short=abc", ["hunter2-hunter2", "abc", ""])
+        text = textsafe.redact("value=hunter2-hunter2 short=abc", ["hunter2-hunter2", "abc", ""])
         self.assertEqual(text, "value=***REDACTED*** short=abc")
 
 
@@ -332,21 +333,21 @@ class PrepareWorkdirTests(unittest.TestCase):
         base = fixtures.tmpdir(self)
         (base / "repo").mkdir()
         (base / "repo" / "a.txt").write_text("a")
-        hb.prepare_workdir({"id": "t", "repo": "repo"}, base, base / "work")
+        workspace.prepare_workdir({"id": "t", "repo": "repo"}, base, base / "work")
         self.assertEqual((base / "work" / "a.txt").read_text(), "a")
 
     def test_git_source_is_checked_out_at_ref_without_history(self) -> None:
         base = fixtures.tmpdir(self)
         repo, old = self.make_git_repo(base)
-        hb.prepare_workdir({"id": "t", "repo": str(repo), "ref": old}, base, base / "work")
+        workspace.prepare_workdir({"id": "t", "repo": str(repo), "ref": old}, base, base / "work")
         self.assertEqual(((base / "work" / "f.txt").read_text(), (base / "work" / ".git").exists()), ("old", False))
 
     def test_git_source_without_ref_uses_head_and_reuses_cache(self) -> None:
         base = fixtures.tmpdir(self)
         repo, _ = self.make_git_repo(base)
         task = {"id": "t", "repo": str(repo)}
-        hb.prepare_workdir(task, base, base / "w1")
-        hb.prepare_workdir(task, base, base / "w2")
+        workspace.prepare_workdir(task, base, base / "w1")
+        workspace.prepare_workdir(task, base, base / "w2")
         self.assertEqual((base / "w2" / "f.txt").read_text(), "new")
 
     def test_a_config_task_may_clone_a_local_repo_and_a_suite_task_may_not(self) -> None:
@@ -354,10 +355,10 @@ class PrepareWorkdirTests(unittest.TestCase):
         git itself refuses `file`, `ssh` and the rest. The cache to workdir clone is ours, so it may use `file`."""
         base = fixtures.tmpdir(self)
         repo, _ = self.make_git_repo(base)
-        hb.prepare_workdir({"id": "t", "repo": str(repo)}, base, base / "w1")
+        workspace.prepare_workdir({"id": "t", "repo": str(repo)}, base, base / "w1")
         suite_task = {"id": "demo/t", "suite": "demo", "repo": str(repo)}
         with self.assertRaises(subprocess.CalledProcessError) as cm:
-            hb.prepare_workdir(suite_task, base, base / "w2")
+            workspace.prepare_workdir(suite_task, base, base / "w2")
         self.assertIn("not allowed", cm.exception.stderr)
 
     def test_the_allowed_protocols_follow_the_task_source(self) -> None:
@@ -369,9 +370,11 @@ class PrepareWorkdirTests(unittest.TestCase):
             Path(args[-1]).mkdir(parents=True)
             (Path(args[-1]) / ".git").mkdir()
 
-        with mock.patch.object(hb, "git", fake_git):
-            hb.prepare_workdir({"id": "c", "repo": "https://example.com/x.git"}, base, base / "w1")
-            hb.prepare_workdir({"id": "s/c", "suite": "s", "repo": "https://example.com/x.git"}, base, base / "w2")
+        with mock.patch.object(workspace, "git", fake_git):
+            workspace.prepare_workdir({"id": "c", "repo": "https://example.com/x.git"}, base, base / "w1")
+            workspace.prepare_workdir(
+                {"id": "s/c", "suite": "s", "repo": "https://example.com/x.git"}, base, base / "w2"
+            )
         self.assertEqual(
             calls,
             [
@@ -384,24 +387,24 @@ class PrepareWorkdirTests(unittest.TestCase):
 
     def test_is_git_source_recognises_urls_and_ssh(self) -> None:
         self.assertEqual(
-            [hb.is_git_source(s) for s in ("a.git", "https://x/y", "git@h:r", "plain")], [True] * 3 + [False]
+            [workspace.is_git_source(s) for s in ("a.git", "https://x/y", "git@h:r", "plain")], [True] * 3 + [False]
         )
 
 
 class GitBinTests(unittest.TestCase):
     def test_resolves_the_git_executable(self) -> None:
         with mock.patch("shutil.which", return_value="/usr/bin/git"):
-            self.assertEqual(hb.git_bin(), "/usr/bin/git")
+            self.assertEqual(workspace.git_bin(), "/usr/bin/git")
 
     def test_exits_when_git_is_missing(self) -> None:
         with mock.patch("shutil.which", return_value=None), self.assertRaises(SystemExit) as cm:
-            hb.git_bin()
+            workspace.git_bin()
         self.assertEqual(cm.exception.code, "git not found on PATH")
 
 
-def baseline_of(test: unittest.TestCase, work: Path) -> hb.Baseline:
+def baseline_of(test: unittest.TestCase, work: Path) -> workspace.Baseline:
     """Baseline of `work` whose git dir lives outside it, like the engine's."""
-    baseline: hb.Baseline = hb.make_baseline(work, fixtures.tmpdir(test) / "baseline.git")
+    baseline: workspace.Baseline = workspace.make_baseline(work, fixtures.tmpdir(test) / "baseline.git")
     return baseline
 
 
@@ -429,7 +432,7 @@ class MakeBaselineTests(unittest.TestCase):
         (work / "secret.txt").write_text("s\n")
         baseline = baseline_of(self, work)
         (work / "secret.txt").write_text("changed\n")
-        self.assertEqual([c.path for c in hb.collect_changes(baseline)], ["secret.txt"])
+        self.assertEqual([c.path for c in workspace.collect_changes(baseline)], ["secret.txt"])
 
 
 class RunStepTests(unittest.TestCase):
@@ -445,7 +448,7 @@ class RunStepTests(unittest.TestCase):
 class HardenedGitTests(unittest.TestCase):
     def test_no_inherited_git_variable_reaches_git(self) -> None:
         with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent", "GIT_CONFIG_COUNT": "1"}):
-            env = hb.git_env()
+            env = workspace.git_env()
         self.assertEqual(
             (sorted(k for k in env if k.startswith("GIT_")), env["GIT_CONFIG_GLOBAL"], env["GIT_CONFIG_NOSYSTEM"]),
             (["GIT_ATTR_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"], "/dev/null", "1"),
@@ -457,9 +460,9 @@ class HardenedGitTests(unittest.TestCase):
         baseline = baseline_of(self, work)
         (work / "a.txt").write_text("b\n")
         (work / "b.txt").write_text("c\n")
-        hb.staged_diff(baseline)  # stage the edits, then make the baseline commit "contain" them
-        tree = hb.hardened_git(baseline.git_dir, work, "write-tree", check=True).stdout.strip()
-        other = hb.hardened_git(baseline.git_dir, work, *GIT_ID, "commit-tree", "-m", "x", tree, check=True)
+        workspace.staged_diff(baseline)  # stage the edits, then make the baseline commit "contain" them
+        tree = workspace.hardened_git(baseline.git_dir, work, "write-tree", check=True).stdout.strip()
+        other = workspace.hardened_git(baseline.git_dir, work, *GIT_ID, "commit-tree", "-m", "x", tree, check=True)
         subprocess.run(
             [
                 "git",
@@ -470,7 +473,7 @@ class HardenedGitTests(unittest.TestCase):
             ],
             check=True,
         )
-        self.assertEqual(sorted(c.path for c in hb.collect_changes(baseline)), ["a.txt", "b.txt"])
+        self.assertEqual(sorted(c.path for c in workspace.collect_changes(baseline)), ["a.txt", "b.txt"])
 
     def test_the_users_global_config_and_excludes_cannot_hide_a_file(self) -> None:
         home = fixtures.tmpdir(self)
@@ -481,7 +484,7 @@ class HardenedGitTests(unittest.TestCase):
         baseline = baseline_of(self, work)
         (work / "conftest.py").write_text("evil\n")
         with mock.patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home)}):
-            self.assertEqual([c.path for c in hb.collect_changes(baseline)], ["conftest.py"])
+            self.assertEqual([c.path for c in workspace.collect_changes(baseline)], ["conftest.py"])
 
 
 class SaveDiffTests(unittest.TestCase):
@@ -491,7 +494,7 @@ class SaveDiffTests(unittest.TestCase):
         baseline = baseline_of(self, work)
         (work / "a.txt").write_text("changed")
         (work / "new.txt").write_text("n")
-        hb.save_diff(baseline, out)
+        workspace.save_diff(baseline, out)
         text = out.read_text()
         self.assertIn("a.txt", text)
         self.assertIn("new.txt", text)
@@ -499,7 +502,7 @@ class SaveDiffTests(unittest.TestCase):
     def test_unknown_baseline_is_reported_in_the_diff_file(self) -> None:
         work, out = fixtures.tmpdir(self), fixtures.tmpdir(self) / "d.diff"
         (work / "a.txt").write_text("a")
-        hb.save_diff(dataclasses.replace(baseline_of(self, work), sha="0" * 40), out)
+        workspace.save_diff(dataclasses.replace(baseline_of(self, work), sha="0" * 40), out)
         self.assertIn("git diff failed", out.read_text())
 
     def test_a_git_that_cannot_run_is_reported_in_the_diff_file(self) -> None:
@@ -507,13 +510,13 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         for error in (OSError("no git"), subprocess.TimeoutExpired("git", 1)):
-            with mock.patch.object(hb, "staged_diff", side_effect=error):
-                hb.save_diff(baseline, out)
+            with mock.patch.object(workspace, "staged_diff", side_effect=error):
+                workspace.save_diff(baseline, out)
             self.assertIn("git diff failed", out.read_text())
 
     def test_directory_that_is_not_a_repo_is_reported_in_the_diff_file(self) -> None:
         out = fixtures.tmpdir(self) / "d.diff"
-        hb.save_diff(hb.Baseline(fixtures.tmpdir(self) / "none.git", fixtures.tmpdir(self), "abc"), out)
+        workspace.save_diff(workspace.Baseline(fixtures.tmpdir(self) / "none.git", fixtures.tmpdir(self), "abc"), out)
         self.assertIn("git diff failed", out.read_text())
 
     def test_long_diff_is_truncated(self) -> None:
@@ -521,7 +524,7 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         (work / "a.txt").write_text("b" * 1000)
-        hb.save_diff(baseline, out, limit=50)
+        workspace.save_diff(baseline, out, limit=50)
         self.assertTrue(out.read_text().endswith("[truncated]"))
 
     def test_a_non_utf8_patch_is_saved_not_raised(self) -> None:
@@ -529,7 +532,7 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         (work / "a.txt").write_bytes(b"caf\xe9\n")
-        hb.save_diff(baseline, out)
+        workspace.save_diff(baseline, out)
         self.assertIn("a.txt", out.read_text())
 
     def test_a_nested_git_directory_is_noted_in_the_audit_diff(self) -> None:
@@ -537,12 +540,12 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         sh(work, "mkdir sub && cd sub && git init -q && echo x > f.txt")
-        hb.save_diff(baseline, out)
+        workspace.save_diff(baseline, out)
         self.assertIn("nested .git: sub/.git", out.read_text())
 
 
 class CollectChangesTests(unittest.TestCase):
-    def repo(self) -> tuple[Path, hb.Baseline]:
+    def repo(self) -> tuple[Path, workspace.Baseline]:
         work = fixtures.tmpdir(self)
         (work / "a.txt").write_text("1\n2\n")
         (work / "gone.txt").write_text("x\n")
@@ -553,53 +556,58 @@ class CollectChangesTests(unittest.TestCase):
         (work / "a.txt").write_text("1\nchanged\nmore\n")
         (work / "sub").mkdir()
         (work / "sub" / "new.txt").write_text("n\n")
-        got = {c.path: (c.added, c.deleted) for c in hb.collect_changes(baseline)}
+        got = {c.path: (c.added, c.deleted) for c in workspace.collect_changes(baseline)}
         self.assertEqual(got, {"a.txt": (2, 1), "sub/new.txt": (1, 0)})
 
     def test_a_rename_is_reported_as_a_delete_and_an_add(self) -> None:
         work, baseline = self.repo()
         (work / "gone.txt").rename(work / "moved.txt")
-        got = {c.path: (c.added, c.deleted) for c in hb.collect_changes(baseline)}
+        got = {c.path: (c.added, c.deleted) for c in workspace.collect_changes(baseline)}
         self.assertEqual(got, {"gone.txt": (0, 1), "moved.txt": (1, 0)})
 
     def test_a_binary_file_counts_as_more_than_any_line_limit(self) -> None:
         work, baseline = self.repo()
         (work / "blob.bin").write_bytes(b"\x00\x01\x02")
         self.assertEqual(
-            [(c.path, c.added, c.deleted) for c in hb.collect_changes(baseline)], [("blob.bin", hb.BINARY_LINES, 0)]
+            [(c.path, c.added, c.deleted) for c in workspace.collect_changes(baseline)],
+            [("blob.bin", workspace.BINARY_LINES, 0)],
         )
-        self.assertTrue(DiffConstraintsGrader({"max_changed_lines": 10**6}).violations(hb.collect_changes(baseline)))
+        self.assertTrue(
+            DiffConstraintsGrader({"max_changed_lines": 10**6}).violations(workspace.collect_changes(baseline))
+        )
 
     def test_a_path_with_a_newline_stays_one_path(self) -> None:
         work, baseline = self.repo()
         (work / "a\nb.txt").write_text("x\n")
-        self.assertEqual([c.path for c in hb.collect_changes(baseline)], ["a\nb.txt"])
+        self.assertEqual([c.path for c in workspace.collect_changes(baseline)], ["a\nb.txt"])
 
     def test_a_git_that_cannot_run_fails_closed(self) -> None:
         _, baseline = self.repo()
         for error in (OSError("no git"), subprocess.TimeoutExpired("git", 1)):
-            with mock.patch.object(hb, "staged_diff", side_effect=error):
-                self.assertEqual(hb.collect_changes(baseline), hb.UNKNOWN_CHANGES)
+            with mock.patch.object(workspace, "staged_diff", side_effect=error):
+                self.assertEqual(workspace.collect_changes(baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_path_with_a_tab_stays_one_path(self) -> None:
         work, baseline = self.repo()
         (work / "a\tb.txt").write_text("x\n")
-        self.assertEqual([(c.path, c.added) for c in hb.collect_changes(baseline)], [("a\tb.txt", 1)])
+        self.assertEqual([(c.path, c.added) for c in workspace.collect_changes(baseline)], [("a\tb.txt", 1)])
         self.assertEqual(
-            hb.parse_numstat("1\t2\ta\tb\tc.txt\0-\t-\tbin\0"),
-            (Change("a\tb\tc.txt", 1, 2), Change("bin", hb.BINARY_LINES, 0)),
+            workspace.parse_numstat("1\t2\ta\tb\tc.txt\0-\t-\tbin\0"),
+            (Change("a\tb\tc.txt", 1, 2), Change("bin", workspace.BINARY_LINES, 0)),
         )
 
     def test_no_changes_gives_an_empty_tuple(self) -> None:
         _, baseline = self.repo()
-        self.assertEqual(hb.collect_changes(baseline), ())
+        self.assertEqual(workspace.collect_changes(baseline), ())
 
     def test_an_unreadable_diff_fails_closed_with_a_path_outside_the_workdir(self) -> None:
         work, baseline = self.repo()
-        self.assertEqual(hb.collect_changes(dataclasses.replace(baseline, sha="0" * 40)), hb.UNKNOWN_CHANGES)
-        missing = hb.Baseline(fixtures.tmpdir(self) / "none.git", work, "abc")
-        self.assertEqual(hb.collect_changes(missing), hb.UNKNOWN_CHANGES)
-        self.assertTrue(hb.UNKNOWN_CHANGES[0].path.startswith("../"))
+        self.assertEqual(
+            workspace.collect_changes(dataclasses.replace(baseline, sha="0" * 40)), workspace.UNKNOWN_CHANGES
+        )
+        missing = workspace.Baseline(fixtures.tmpdir(self) / "none.git", work, "abc")
+        self.assertEqual(workspace.collect_changes(missing), workspace.UNKNOWN_CHANGES)
+        self.assertTrue(workspace.UNKNOWN_CHANGES[0].path.startswith("../"))
 
 
 class GitBypassTests(unittest.TestCase):
@@ -613,11 +621,11 @@ class GitBypassTests(unittest.TestCase):
         self.baseline = baseline_of(self, self.work)
 
     def paths(self) -> list[str]:
-        return sorted(c.path for c in hb.collect_changes(self.baseline))
+        return sorted(c.path for c in workspace.collect_changes(self.baseline))
 
     def forbidden_hit(self) -> bool:
         grader = DiffConstraintsGrader({"forbidden": ["tests/*", "conftest.py"]})
-        return bool(grader.violations(hb.collect_changes(self.baseline)))
+        return bool(grader.violations(workspace.collect_changes(self.baseline)))
 
     def test_hiding_tricks_through_an_agent_repo_still_fail_diff_constraints(self) -> None:
         # Every script is something the agent can run in its workdir. None touches the baseline git dir.
@@ -656,15 +664,15 @@ class GitBypassTests(unittest.TestCase):
 
     def test_a_nested_git_directory_fails_closed_and_cannot_hide_its_files(self) -> None:
         sh(self.work, "mkdir tests/vendored && cd tests/vendored && git init -q && echo evil > e.py")
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_nested_git_file_fails_closed(self) -> None:
         sh(self.work, "echo 'gitdir: /somewhere' > .git")
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_git_dir_symlink_fails_closed(self) -> None:
         sh(self.work, "mkdir -p a/b && ln -s /tmp a/b/.git")
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_the_workdir_git_config_is_never_read(self) -> None:
         marker = self.work.parent / f"{self.work.name}.marker"
@@ -676,8 +684,8 @@ class GitBypassTests(unittest.TestCase):
         )
         sh(self.work, script)
         # The low-level calls run git even though the nested repo makes `collect_changes` fail closed.
-        hb.staged_diff(self.baseline, "--numstat")
-        hb.staged_diff(self.baseline, "--stat", "--patch")
+        workspace.staged_diff(self.baseline, "--numstat")
+        workspace.staged_diff(self.baseline, "--stat", "--patch")
         self.assertFalse(marker.exists())
 
 
@@ -693,7 +701,7 @@ class AttributesAndFailuresTests(unittest.TestCase):
         self.grader = DiffConstraintsGrader({"forbidden": ["tests/*"], "max_changed_lines": 5})
 
     def paths(self) -> list[str]:
-        return sorted(c.path for c in hb.collect_changes(self.baseline))
+        return sorted(c.path for c in workspace.collect_changes(self.baseline))
 
     def test_a_working_tree_encoding_attribute_cannot_make_the_add_fail_open(self) -> None:
         sh(self.work, "printf '* working-tree-encoding=UTF-16\\n' > .gitattributes && echo y >> tests/test_a.py")
@@ -706,7 +714,7 @@ class AttributesAndFailuresTests(unittest.TestCase):
                     self.work,
                     f"printf '{attr}\\n' > .gitattributes && python3 -c \"open('src.py','w').write('l\\\\n'*100)\"",
                 )
-                changes = hb.collect_changes(self.baseline)
+                changes = workspace.collect_changes(self.baseline)
                 self.assertEqual(sum(c.added for c in changes if c.path == "src.py"), 100)
                 self.assertTrue(self.grader.violations(changes))
 
@@ -714,47 +722,49 @@ class AttributesAndFailuresTests(unittest.TestCase):
         sh(
             self.work, "echo y >> tests/test_a.py && git init -q sub && echo e > sub/e.py"
         )  # a nested repo without a commit: git add fails
-        with self.assertRaises(hb.GitError) as cm:
-            hb.staged_diff(self.baseline, "--stat")
+        with self.assertRaises(workspace.GitError) as cm:
+            workspace.staged_diff(self.baseline, "--stat")
         self.assertIn("git add failed", str(cm.exception))
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_failing_add_is_written_to_the_audit_diff_with_secrets_redacted(self) -> None:
         sh(self.work, "git init -q sub && echo e > sub/e.py")
         out = fixtures.tmpdir(self) / "d.diff"
-        with mock.patch.object(hb, "staged_diff", side_effect=hb.GitError("git add failed: token-0123456789")):
-            hb.save_diff(self.baseline, out, secrets=["token-0123456789"])
+        with mock.patch.object(
+            workspace, "staged_diff", side_effect=workspace.GitError("git add failed: token-0123456789")
+        ):
+            workspace.save_diff(self.baseline, out, secrets=["token-0123456789"])
         self.assertIn("git add failed: ***REDACTED***", out.read_text())
-        hb.save_diff(self.baseline, out)
+        workspace.save_diff(self.baseline, out)
         self.assertIn("git add failed", out.read_text())
 
     def test_an_unreadable_file_never_ends_as_no_changes(self) -> None:
         sh(self.work, "echo y >> tests/test_a.py && echo s > secret && chmod 000 secret")
         self.addCleanup(os.chmod, self.work / "secret", 0o600)
-        changes = hb.collect_changes(self.baseline)
-        self.assertTrue(changes == hb.UNKNOWN_CHANGES or "tests/test_a.py" in [c.path for c in changes])
+        changes = workspace.collect_changes(self.baseline)
+        self.assertTrue(changes == workspace.UNKNOWN_CHANGES or "tests/test_a.py" in [c.path for c in changes])
         self.assertTrue(self.grader.violations(changes))
 
     def test_an_unreadable_tracked_file_never_ends_as_no_changes(self) -> None:
         sh(self.work, "echo y >> tests/test_a.py && chmod 000 src.py")
         self.addCleanup(os.chmod, self.work / "src.py", 0o600)
-        self.assertTrue(self.grader.violations(hb.collect_changes(self.baseline)))
+        self.assertTrue(self.grader.violations(workspace.collect_changes(self.baseline)))
 
     def test_without_the_attributes_file_the_diff_fails_closed_and_says_so(self) -> None:
         sh(self.work, "echo y >> tests/test_a.py")
         out = fixtures.tmpdir(self) / "d.diff"
         (self.baseline.git_dir / "info" / "attributes").unlink()
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
-        hb.save_diff(self.baseline, out)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
+        workspace.save_diff(self.baseline, out)
         self.assertIn("info/attributes", out.read_text())
 
     def test_a_baseline_that_could_not_write_the_attributes_file_fails_closed(self) -> None:
         work = fixtures.tmpdir(self)
         (work / "a.txt").write_text("a\n")
-        with mock.patch.object(hb, "write_info_attributes", side_effect=OSError("read-only")):
+        with mock.patch.object(workspace, "write_info_attributes", side_effect=OSError("read-only")):
             baseline = baseline_of(self, work)
         (work / "a.txt").write_text("edited\n")
-        self.assertEqual(hb.collect_changes(baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(baseline), workspace.UNKNOWN_CHANGES)
 
     def test_the_attributes_file_hides_every_attribute_that_changes_how_a_file_is_added(self) -> None:
         (self.work / ".gitattributes").write_text("* filter=x diff=y text eol=crlf working-tree-encoding=UTF-16\n")
@@ -781,14 +791,14 @@ class AttributesWithoutAttrSourceTests(AttributesAndFailuresTests):
     """Every attribute test again on a git older than 2.40: `info/attributes` alone must hold."""
 
     def setUp(self) -> None:
-        patcher = mock.patch.object(hb, "git_version", return_value=(2, 34))
+        patcher = mock.patch.object(workspace, "git_version", return_value=(2, 34))
         patcher.start()
         self.addCleanup(patcher.stop)
         super().setUp()
 
     def test_the_attr_source_option_is_not_passed(self) -> None:
         with mock.patch.object(subprocess, "run") as run:
-            hb.hardened_git(self.work.parent, self.work, "status")
+            workspace.hardened_git(self.work.parent, self.work, "status")
         self.assertFalse(any(a.startswith("--attr-source") for a in run.call_args.args[0]))
 
     def test_a_filter_attribute_does_not_run_or_change_a_file(self) -> None:
@@ -798,15 +808,15 @@ class AttributesWithoutAttrSourceTests(AttributesAndFailuresTests):
 
 class GitVersionTests(unittest.TestCase):
     def test_git_version_is_read_once_from_git_version_output(self) -> None:
-        hb.git_version.cache_clear()
-        self.addCleanup(hb.git_version.cache_clear)
+        workspace.git_version.cache_clear()
+        self.addCleanup(workspace.git_version.cache_clear)
         fake = subprocess.CompletedProcess([], 0, stdout="git version 2.39.5 (Apple Git-154)\n")
         with mock.patch.object(subprocess, "run", return_value=fake) as run:
-            self.assertEqual((hb.git_version(), hb.git_version()), ((2, 39), (2, 39)))
+            self.assertEqual((workspace.git_version(), workspace.git_version()), ((2, 39), (2, 39)))
         self.assertEqual(run.call_count, 1)
-        hb.git_version.cache_clear()
+        workspace.git_version.cache_clear()
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="weird")):
-            self.assertEqual(hb.git_version(), (0, 0))
+            self.assertEqual(workspace.git_version(), (0, 0))
 
 
 class FreshIndexAndEnvTests(unittest.TestCase):
@@ -823,24 +833,24 @@ class FreshIndexAndEnvTests(unittest.TestCase):
         subprocess.run(["git", *git, "update-index", "--assume-unchanged", "ignored.txt"], check=True, cwd=self.work)
         (self.work / "a.txt").write_text("edited\n")
         (self.work / "ignored.txt").write_text("edited\n")
-        self.assertEqual(sorted(c.path for c in hb.collect_changes(self.baseline)), ["a.txt", "ignored.txt"])
+        self.assertEqual(sorted(c.path for c in workspace.collect_changes(self.baseline)), ["a.txt", "ignored.txt"])
 
     def test_a_diff_leaves_the_stored_index_untouched(self) -> None:
         stored = self.baseline.git_dir / "index"
         before = stored.read_bytes()
         (self.work / "a.txt").write_text("edited\n")
-        hb.collect_changes(self.baseline)
-        hb.save_diff(self.baseline, fixtures.tmpdir(self) / "d.diff")
+        workspace.collect_changes(self.baseline)
+        workspace.save_diff(self.baseline, fixtures.tmpdir(self) / "d.diff")
         self.assertEqual(stored.read_bytes(), before)
 
     def test_inherited_git_variables_do_not_change_the_result(self) -> None:
         (self.work / "a.txt").write_text("edited\n")
         env = {"GIT_DIR": "/nonexistent", "GIT_INDEX_FILE": "/nonexistent/index", "GIT_WORK_TREE": "/nonexistent"}
         with mock.patch.dict(os.environ, env):
-            self.assertEqual([c.path for c in hb.collect_changes(self.baseline)], ["a.txt"])
+            self.assertEqual([c.path for c in workspace.collect_changes(self.baseline)], ["a.txt"])
 
     def test_a_file_a_gitignore_listed_before_the_baseline_is_not_a_change(self) -> None:
-        self.assertEqual(hb.collect_changes(self.baseline), ())
+        self.assertEqual(workspace.collect_changes(self.baseline), ())
 
 
 class ProtectedPathTests(unittest.TestCase):
@@ -853,11 +863,11 @@ class ProtectedPathTests(unittest.TestCase):
         (self.work / "runner.py").write_text("orig")
 
     def test_restore_undoes_edits_additions_and_deletions(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "tests_dir" / "t.py").write_text("hacked")
         (self.work / "tests_dir" / "extra.py").write_text("planted")
         (self.work / "runner.py").unlink()
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         self.assertEqual(
             (
                 (self.work / "tests_dir" / "t.py").read_text(),
@@ -868,30 +878,30 @@ class ProtectedPathTests(unittest.TestCase):
         )
 
     def test_bytecode_the_agent_leaves_in_a_protected_directory_is_removed_on_restore(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "tests_dir" / "__pycache__").mkdir()
         (self.work / "tests_dir" / "__pycache__" / "t.cpython-312.pyc").write_bytes(b"poison")
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         self.assertEqual(sorted(p.name for p in (self.work / "tests_dir").iterdir()), ["t.py"])
 
     def test_path_replaced_by_a_symlink_is_restored_as_a_real_file(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "runner.py").unlink()
         (self.work / "runner.py").symlink_to("/etc/hostname")
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         runner = self.work / "runner.py"
         self.assertEqual((runner.is_symlink(), runner.read_text()), (False, "orig"))
 
     def test_path_absent_at_snapshot_time_is_removed_on_restore(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "missing.txt").write_text("planted")
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         self.assertFalse((self.work / "missing.txt").exists())
 
     def test_symlinked_protected_path_is_snapshotted_as_a_link(self) -> None:
         (self.work / "runner.py").unlink()
         (self.work / "runner.py").symlink_to("target")
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         self.assertTrue((self.snap / "runner.py").is_symlink())
 
 
