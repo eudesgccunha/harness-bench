@@ -4,6 +4,8 @@ All notable changes are listed here. The project follows [Semantic Versioning](h
 
 ## Unreleased
 
+## 0.1.0 (2026-12-03)
+
 First versioned state of the project. It is verified offline, with fake agents and a fake LiteLLM.
 
 ### Added

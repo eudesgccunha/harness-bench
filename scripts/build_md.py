@@ -114,6 +114,7 @@ HBENCH_TESTS = [
     "tests/test_cli.py",
     "tests/test_config.py",
     "tests/test_planning.py",
+    "tests/test_release.py",
     "tests/test_runners.py",
     "tests/test_graders.py",
     "tests/test_artifact_graders.py",
