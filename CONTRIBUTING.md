@@ -53,6 +53,23 @@ Only a person can certify. If an agent wrote the commit, review it and sign it o
 
 A change that a user can notice gets a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
 
+## Releases
+
+A maintainer makes a release:
+
+1. On `develop`, set the version in `harness_bench.py` (`VERSION`) and `pyproject.toml`, run `uv lock`, and move the "Unreleased" lines of the changelog under `## X.Y.Z (date)`. `tests/test_release.py` checks that the three agree.
+2. Open a pull request from `develop` to `main` and merge it.
+3. Tag the merge commit on `main` and publish the release:
+
+```bash
+git switch main && git pull --ff-only
+git tag -a vX.Y.Z -m "harness-bench X.Y.Z"
+git push origin vX.Y.Z
+gh release create vX.Y.Z --verify-tag --title "vX.Y.Z" --notes-file <(awk '/^## X.Y.Z /{f=1;next} /^## /{f=0} f' CHANGELOG.md)
+```
+
+A published tag is not moved. A fix gets a new version.
+
 ## Conduct
 
 Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md).
