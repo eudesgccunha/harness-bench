@@ -1,5 +1,5 @@
 """The network rules every outgoing request follows: https (http only for localhost), no redirects, a total
-deadline and a cap on the reply that is read. `check_litellm_url` (the engine) and the OTLP sink share them."""
+deadline and a cap on the reply that is read. The engine and the OTLP sink share them."""
 
 import threading
 import urllib.error
@@ -8,6 +8,8 @@ import urllib.request
 from collections.abc import Mapping
 from email.message import Message
 from typing import IO
+
+from hbench.errors import ConfigError
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 MAX_REPLY_BYTES = 1_000_000
@@ -21,6 +23,12 @@ def url_allowed(url: str) -> bool:
     """Whether `url` is https, or http to localhost."""
     u = urllib.parse.urlparse(url)
     return u.scheme == "https" or (u.scheme == "http" and u.hostname in LOCAL_HOSTS)
+
+
+def check_litellm_url(base_url: str, name: str = "litellm.base_url") -> None:
+    """Raises `ConfigError` unless `base_url` is https, or http to localhost. `name` is the setting in the message."""
+    if not url_allowed(base_url):
+        raise ConfigError(f"{name} must use https (http only for localhost): {base_url}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

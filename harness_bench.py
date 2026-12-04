@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import secrets
 import shlex
 import shutil
@@ -36,11 +35,11 @@ from typing import Any
 if sys.version_info < (3, 12):
     sys.exit("Python 3.12+ required")
 
-from hbench import attempt, cli, execution, report, textsafe, workspace  # noqa: E402
+from hbench import attempt, cli, config, execution, report, textsafe, workspace  # noqa: E402
 from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
-from hbench.core.ids import new_run_id, sha256_json, trial_id  # noqa: E402
+from hbench.core.ids import new_run_id, trial_id  # noqa: E402
 from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
 from hbench.termination import classify_agent  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, GradePlan, grade_plan  # noqa: E402
@@ -50,14 +49,18 @@ from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noq
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
 from hbench.judge import GatewayJudge, Judge, JudgeError  # noqa: E402
-from hbench.net import NoRedirect, url_allowed  # noqa: E402
+from hbench.net import NoRedirect, check_litellm_url  # noqa: E402
+from hbench.config import JUDGE_MAX_ARTIFACT_BYTES, JUDGE_TIMEOUT, check_cost_source, check_judge_section  # noqa: E402
+from hbench.config import config_hash, expand_suites, load_config_suites, report_options  # noqa: E402
+from hbench.config import suite_version_of, uses_judge, validate_and_warn  # noqa: E402
+from hbench.env import base_env, expand_env, require_env_ref, spend_key_vars  # noqa: E402
+from hbench.errors import ConfigError, exit_on_config_error  # noqa: E402
 from hbench.plugins import PluginError, redactor_for  # noqa: E402
 from hbench.runners.base import HarnessRunner, ParseUsage, build_argv  # noqa: E402
-from hbench.sinks import sink_secret_vars, sinks_for  # noqa: E402
 from hbench.sinks.base import Sink  # noqa: E402
 from hbench.sinks.feed import SinkFeed  # noqa: E402
-from hbench.sandboxes import Sandbox, SandboxError, sandbox_for  # noqa: E402
-from hbench.suites import SUITE_ONLY_KEYS, SUITE_PATH_KEYS, Suite, SuiteError, load_suite, suite_tasks  # noqa: E402
+from hbench.sandboxes import Sandbox, SandboxError  # noqa: E402
+from hbench.suites import SuiteError  # noqa: E402
 
 VERSION = "0.0.0"
 
@@ -71,10 +74,6 @@ parse_null: ParseUsage = _runners.parse_null
 
 
 # ---------------------------------------------------------------- helpers
-
-
-def expand_env(value: str) -> str:
-    return re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m.group(1), ""), value)
 
 
 # ---------------------------------------------------------------- cost
@@ -96,241 +95,19 @@ def computed_cost(u: Mapping[str, Any], price: Mapping[str, Any] | None) -> floa
 
 # ---------------------------------------------------------------- safety helpers
 
-# Environment the agent and the setup/test commands get. Everything else (cloud
-# credentials, tokens, SSH agent, the LiteLLM spend key) stays out unless a harness
-# names it explicitly in its "env" block.
-BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR")
-
-
-def env_var_names(value: str | None) -> set[str]:
-    return set(re.findall(r"\$\{(\w+)\}", value or ""))
-
-
-def base_env(cfg: Mapping[str, Any]) -> dict[str, str]:
-    env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
-    for k in cfg.get("env_passthrough", []):
-        if k in os.environ:
-            env[k] = os.environ[k]
-    for k in spend_key_vars(cfg):
-        env.pop(k, None)
-    return env
-
-
-def spend_key_vars(cfg: Mapping[str, Any]) -> set[str]:
-    """The environment variables that hold a gateway key (LiteLLM spend key, judge key, the header values of the sinks):
-    never given to an agent, always redacted."""
-    judge = cfg.get("judge")
-    judge_key = judge.get("api_key") if isinstance(judge, Mapping) else None
-    return (
-        env_var_names((cfg.get("litellm") or {}).get("api_key"))
-        | env_var_names(judge_key if isinstance(judge_key, str) else None)
-        | sink_secret_vars(cfg)
-    )
-
-
-def require_env_ref(value: object, name: str) -> None:
-    """Exits unless `value` is exactly one `${VAR}` reference. A key written into the config is not in the
-    environment, so the redaction of logs and the filter of the agent's environment would never know it."""
-    if not isinstance(value, str) or not re.fullmatch(r"\$\{\w+\}", value):
-        sys.exit(
-            f"{name} must name an environment variable, written exactly ${{VAR}}; "
-            "a key written in the config is never redacted"
-        )
-
-
-def check_cost_source(name: str) -> None:
-    if name not in report.COST_SOURCES:
-        sys.exit(f"invalid cost_source {name!r}: use one of {', '.join(report.COST_SOURCES)}")
-
-
-def report_options(cfg: Mapping[str, Any]) -> tuple[float, float]:
-    """`(recommend_within_pp, target_ci_width)` from the config, validated; exits with a message naming the key."""
-    pp = cfg.get("recommend_within_pp", 5)
-    width = cfg.get("target_ci_width", 0.2)
-    if isinstance(pp, bool) or not isinstance(pp, int | float) or not 0 <= pp <= 100:
-        sys.exit(f"invalid recommend_within_pp {pp!r}: use a number from 0 to 100")
-    if isinstance(width, bool) or not isinstance(width, int | float) or not 0 < width <= 1:
-        sys.exit(f"invalid target_ci_width {width!r}: use a number above 0 and up to 1")
-    return pp, width
-
-
-def load_config_suites(cfg: Mapping[str, Any], base: Path) -> list[Suite]:
-    """The suites listed in the config's `suites` key (directories relative to the config).
-    Raises `SuiteError` naming the entry and the problem."""
-    entries = cfg.get("suites", [])
-    if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
-        raise SuiteError("suites must be a list of suite directories")
-    loaded = []
-    for entry in entries:
-        try:
-            loaded.append(load_suite(base / entry))
-        except SuiteError as e:
-            raise SuiteError(f"suite {entry}: {e}") from e
-    return loaded
-
-
-def check_config_tasks(cfg: Mapping[str, Any]) -> None:
-    """Exits when a config task carries a key only a suite task has: the engine reads `suite` to tell suite tasks
-    (someone else's data, with a narrower git policy) from the user's own, so a config task must not set it."""
-    for task in cfg.get("tasks", []):
-        reserved = sorted(SUITE_ONLY_KEYS & task.keys())
-        if reserved:
-            sys.exit(f"task {task.get('id')!r}: key(s) {', '.join(reserved)} are reserved for suite tasks; remove them")
-
-
-def expand_suites(cfg: Mapping[str, Any], base: Path) -> Mapping[str, Any]:
-    """`cfg` with the tasks of its suites appended to `tasks`. A config without `suites` is returned as it is.
-    A task id used twice (two suites of one name, or a config task with the id of a suite task) exits naming both."""
-    check_config_tasks(cfg)
-    try:
-        suites = load_config_suites(cfg, base)
-    except SuiteError as e:
-        sys.exit(str(e))
-    if not suites:
-        return cfg
-    tasks = list(cfg.get("tasks", []))
-    origin = {task["id"]: "config tasks" for task in tasks}
-    for suite in suites:
-        for task in suite_tasks(suite):
-            if task["id"] in origin:
-                sys.exit(f"duplicate task id {task['id']!r}: defined in {origin[task['id']]} and in suite {suite.path}")
-            origin[task["id"]] = f"suite {suite.path}"
-            tasks.append(task)
-    return {**cfg, "tasks": tasks}
-
-
-def valid_task_id(task: Mapping[str, Any]) -> bool:
-    """A config task id is one safe name. A suite task id is `<suite>/<task>`, each part a safe name."""
-    task_id = str(task["id"])
-    parts = task_id.split("/") if "suite" in task else [task_id]
-    if "suite" in task and (len(parts) != 2 or not all(parts)):
-        return False
-    return not any(textsafe.SAFE_NAME.search(part) or part.startswith(".") for part in parts)
-
-
-JUDGE_KEYS = frozenset({"base_url", "api_key", "model", "timeout", "max_artifact_bytes", "calibration", "redactor"})
-JUDGE_TIMEOUT = 120
-JUDGE_MAX_ARTIFACT_BYTES = 200_000
 MAX_JUDGE_REPLY_BYTES = 1_000_000
 
 
-def uses_judge(cfg: Mapping[str, Any]) -> bool:
-    """Whether a task of `cfg` has an `llm_rubric` grader, the only reason the engine ever calls the judge."""
-    return any(
-        isinstance(grader, Mapping) and grader.get("type") == "llm_rubric"
-        for task in cfg.get("tasks", [])
-        for grader in (task.get("graders") if isinstance(task.get("graders"), list) else [])
-    )
-
-
-def _judge_text(section: Mapping[str, Any], key: str) -> str:
-    """The required string `judge.<key>` with its `${VAR}` references expanded, which must not be empty."""
-    value = section.get(key)
-    if not isinstance(value, str) or not value:
-        sys.exit(f"judge.{key} must be a non-empty string")
-    expanded = expand_env(value)
-    if not expanded:
-        names = ", ".join(sorted(env_var_names(value))) or "the value"
-        sys.exit(f"judge.{key} is empty: set the environment variable {names}")
-    return expanded
-
-
-def validate_judge(cfg: Mapping[str, Any]) -> None:
-    """`check_judge_section`, but only for a config with an `llm_rubric` task: without one the engine never reads
-    the section."""
-    if uses_judge(cfg):
-        check_judge_section(cfg)
-
-
-def check_judge_section(cfg: Mapping[str, Any]) -> None:
-    """Exits unless the `judge` section of `cfg` is complete and its URL passes the rule of `check_litellm_url`."""
-    section = cfg.get("judge")
-    if not isinstance(section, Mapping):
-        sys.exit(
-            "the config needs a 'judge' object with base_url, api_key and model (llm_rubric and judge calibrate use it)"
-        )
-    unknown = sorted(set(section) - JUDGE_KEYS)
-    if unknown:
-        sys.exit(f"judge: unknown key(s) {', '.join(unknown)}")
-    check_litellm_url(_judge_text(section, "base_url"), "judge.base_url")
-    require_env_ref(section.get("api_key"), "judge.api_key")
-    _judge_text(section, "api_key")
-    if not isinstance(section.get("model"), str) or not section["model"]:
-        sys.exit("judge.model must be a non-empty string")
-    timeout = section.get("timeout", JUDGE_TIMEOUT)
-    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
-        sys.exit(f"judge.timeout must be a number of seconds above 0, got {timeout!r}")
-    limit = section.get("max_artifact_bytes", JUDGE_MAX_ARTIFACT_BYTES)
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        sys.exit(f"judge.max_artifact_bytes must be a whole number above 0, got {limit!r}")
-    for key in ("calibration", "redactor"):
-        if key in section and (not isinstance(section[key], str) or not section[key]):
-            sys.exit(f"judge.{key} must be a non-empty string")
-
-
-def validate_config(cfg: Mapping[str, Any]) -> None:
-    check_cost_source(cfg.get("cost_source", "auto"))
-    if cfg.get("litellm"):
-        require_env_ref(cfg["litellm"].get("api_key"), "litellm.api_key")
-    report_options(cfg)
-    file_names: dict[str, str] = {}
-    for task in cfg["tasks"]:
-        if not valid_task_id(task):
-            sys.exit(f"invalid task id {task['id']!r}: use only letters, digits, _ . - (no leading dot)")
-        if file_names.setdefault(textsafe.safe(task["id"]), task["id"]) != task["id"]:
-            other = file_names[textsafe.safe(task["id"])]
-            sys.exit(f"task ids {other!r} and {task['id']!r} would share the same file names")
-        for field in ("repo", "ref"):
-            if str(task.get(field, "")).startswith("-"):
-                sys.exit(f"task {task['id']}: {field} must not start with '-'")
-        for p in task.get("protected_paths", []):
-            if Path(p).is_absolute() or ".." in Path(p).parts:
-                sys.exit(f"task {task['id']}: protected path {p!r} must be relative, without '..'")
-        try:
-            grade_plan(task)
-        except ValueError as e:
-            sys.exit(f"task {task['id']}: {e}")
-        if (
-            task.get("hidden_tests")
-            and "graders" in task
-            and not any(g.get("type") == "hidden_tests" for g in task["graders"])
-        ):
-            print(
-                f"warning: task {task['id']} sets 'hidden_tests' but its graders have no hidden_tests grader: ignored"
-            )
-    for name, harness in cfg["harnesses"].items():
-        if textsafe.SAFE_NAME.search(name):
-            sys.exit(f"invalid harness name {name!r}")
-        try:
-            runner_for(harness)
-        except ValueError as e:
-            sys.exit(f"harness {name}: {e}")
-    validate_judge(cfg)
-    make_sandbox(cfg)  # exits with a message for a bad `sandbox` section (a tag instead of a digest, bad limits)
-    make_sinks(cfg, Path())  # likewise for `sinks`; building a sink does no I/O, so the base only matters to `run`
-    leaked = spend_key_vars(cfg) & (
-        set(cfg.get("env_passthrough", []))
-        | {v for h in cfg["harnesses"].values() for val in h.get("env", {}).values() for v in env_var_names(val)}
-    )
-    if leaked:
-        sys.exit(f"LiteLLM spend key {sorted(leaked)} must not be passed to agents")
-
-
 def make_sandbox(cfg: Mapping[str, Any]) -> Sandbox:
-    """The sandbox of the config (ADR 0010); exits with a message when its section is invalid. Its helper commands
-    (`docker rm`) go through `run_proc` with the env allowlist, like every other command."""
-    try:
-        return sandbox_for(cfg, execution.run_proc, base_env(cfg))
-    except ValueError as e:  # SandboxError and PluginError
-        sys.exit(f"sandbox: {e}")
+    """The sandbox of the config (ADR 0010); exits with a message when its section is invalid."""
+    with exit_on_config_error():
+        return config.make_sandbox(cfg)
 
 
 def make_sinks(cfg: Mapping[str, Any], base: Path) -> list[Sink]:
     """The sinks of the config (ADR 0011); exits with a message when a `sinks` entry is invalid."""
-    try:
-        return sinks_for(cfg, base)
-    except ValueError as e:  # SinkError and PluginError
-        sys.exit(f"sinks: {e}")
+    with exit_on_config_error():
+        return config.make_sinks(cfg, base)
 
 
 def is_sandboxed(cfg: Mapping[str, Any]) -> bool:
@@ -401,26 +178,6 @@ def holds_token(directory: Path, token: object) -> bool:
         return isinstance(token, str) and bool(token) and (directory / OWNER_MARK_FILE).read_text() == token
     except OSError:
         return False
-
-
-def stable_task(task: Mapping[str, Any]) -> dict[str, Any]:
-    """`task` as it enters the hash of a run. A suite task's directories are relative to its suite directory, so the
-    hash does not depend on the checkout path. A git URL stays as it is."""
-    if "suite" not in task:
-        return dict(task)
-    root = Path(task["suite_dir"])
-    stable = {k: v for k, v in task.items() if k != "suite_dir"}
-    for key in SUITE_PATH_KEYS:
-        if key in stable and Path(stable[key]).is_relative_to(root):
-            stable[key] = Path(stable[key]).relative_to(root).as_posix()
-    return stable
-
-
-def suite_version_of(tasks: Sequence[Mapping[str, Any]]) -> str:
-    """What `RunInfo.suite_version` records: the hash of the tasks, led by `name@version,...` when suites ran."""
-    labels = list(dict.fromkeys(t["suite_label"] for t in tasks if "suite" in t))
-    digest = sha256_json([stable_task(t) for t in tasks])[:12]
-    return f"{','.join(labels)}+{digest}" if labels else digest
 
 
 @dataclass(frozen=True)
@@ -603,11 +360,6 @@ def planned_trial_id(run_id: str, planned: _Planned) -> str:
     return trial_id(run_id, planned.task["id"], target.target_id, planned.rep)
 
 
-def config_hash(cfg: Mapping[str, Any]) -> str:
-    """The hash of the config as written (`${VAR}` references, not values; suite tasks left out)."""
-    return sha256_json({**cfg, "tasks": [t for t in cfg["tasks"] if "suite" not in t]})
-
-
 def open_resumed_run(out_dir: Path, run_id: str, cfg: Mapping[str, Any], force: bool) -> RunWriter:
     """The writer of the run `run_id` for `--resume`. Exits with a message when the run cannot be resumed: it does not
     exist, its files are invalid, the config is not the one it ran with, or a live process still holds it."""
@@ -649,8 +401,9 @@ def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
 
 
 def _run_matrix(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path, git_root: Path) -> None:
-    cfg = expand_suites(cfg, base)
-    validate_config(cfg)
+    with exit_on_config_error():
+        cfg = expand_suites(cfg, base)
+        validate_and_warn(cfg)
     resume_id = getattr(args, "resume", None)
     if resume_id and args.dry_run:
         sys.exit("resume: --resume and --dry-run cannot be combined")
@@ -953,15 +706,9 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
 # ---------------------------------------------------------------- LiteLLM
 
 
-def check_litellm_url(base_url: str, name: str = "litellm.base_url") -> None:
-    """Exits unless `base_url` is https, or http to localhost. `name` is the setting shown in the message."""
-    if url_allowed(base_url):
-        return
-    sys.exit(f"{name} must use https (http only for localhost): {base_url}")
-
-
 def litellm_get(base_url: str, key: str, path: str, params: Mapping[str, Any]) -> Any:
-    check_litellm_url(base_url)
+    with exit_on_config_error():
+        check_litellm_url(base_url)
     url = base_url.rstrip("/") + path + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
     opener = urllib.request.build_opener(NoRedirect)
@@ -976,8 +723,8 @@ def judge_post(url: str, headers: Mapping[str, str], body: bytes, timeout: float
     any other failure (HTTP status, timeout, connection) is raised as it is for the judge to wrap."""
     try:
         check_litellm_url(url, "judge.base_url")
-    except SystemExit as e:
-        raise JudgeError(str(e.code)) from e
+    except ConfigError as e:
+        raise JudgeError(str(e)) from e
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     # `timeout` alone limits each socket operation, so a server that drips the status line, the headers or the body
     # never times out. urllib gives no hook before each operation, so the whole exchange runs in a daemon thread
@@ -1062,7 +809,8 @@ def gateway_judge(section: Mapping[str, Any], secrets: Iterable[str], plugin: Ca
 def calibration_judge(cfg: Mapping[str, Any]) -> Judge:
     """The judge for `judge calibrate`: the config must have a valid `judge` section (checked here), whether or not
     a task uses it. Its redaction covers the same secrets as a run."""
-    check_judge_section(cfg)
+    with exit_on_config_error():
+        check_judge_section(cfg)
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
     return gateway_judge(cfg["judge"], secrets, load_redactor(cfg["judge"]))
 
@@ -1110,7 +858,8 @@ def row_tags(r: Mapping[str, Any]) -> list[Any]:
 
 def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) -> None:
     lcfg = cfg.get("litellm") or sys.exit("config has no 'litellm' section")
-    require_env_ref(lcfg.get("api_key"), "litellm.api_key")
+    with exit_on_config_error():
+        require_env_ref(lcfg.get("api_key"), "litellm.api_key")
     base_url, key = expand_env(lcfg["base_url"]), expand_env(lcfg["api_key"])
     if not base_url or not key:
         sys.exit("litellm.base_url / litellm.api_key empty (check env vars)")
@@ -1207,8 +956,9 @@ def cmd_report(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) -> 
     if not rows:
         sys.exit(f"no results in {results_path}")
     cost_source = getattr(args, "cost_source", None) or cfg.get("cost_source", "auto")
-    check_cost_source(cost_source)
-    within_pp, target_width = report_options(cfg)
+    with exit_on_config_error():
+        check_cost_source(cost_source)
+        within_pp, target_width = report_options(cfg)
     null_harnesses = {name for name, h in cfg.get("harnesses", {}).items() if h.get("parser") == "null"}
     trials = trials_from_rows(rows, warn=print)
     only = sorted(set(getattr(args, "report_only", None) or []))

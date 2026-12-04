@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import fixtures
-import harness_bench as hb
+from hbench import env as hbenv
 from hbench.core.models import RunInfo, TrialResult
 from hbench.plugins import SINK_GROUP, PluginError
 from hbench.sinks import Sink, SinkError, sink_secret_vars, sinks_for
@@ -164,7 +164,7 @@ class OtlpSectionTests(unittest.TestCase):
         self.assertEqual(sink_secret_vars(cfg), {"HB_ONE", "HB_TWO"})
         self.assertEqual(sink_secret_vars({"sinks": [{"type": "otlp", "headers": "x"}]}), set())
         self.assertEqual(sink_secret_vars({}), set())
-        self.assertEqual(hb.spend_key_vars(cfg), {"HB_ONE", "HB_TWO"})
+        self.assertEqual(hbenv.spend_key_vars(cfg), {"HB_ONE", "HB_TWO"})
 
 
 class Recording:

@@ -280,6 +280,12 @@ class UrlAndNetworkTests(ServerTestCase, DoctorCase):
         self.assertIn("page_size=1", self.server.requests[1][1])
         self.assertEqual((checks["litellm health"].ok, checks["litellm spend key"].ok), (True, True))
 
+    def test_the_network_checks_find_the_engine_when_none_is_given(self) -> None:
+        self.server.route("/health/liveliness", ok("I'm alive!"))
+        self.server.route("/spend/logs/v2", ok({"data": [], "total_pages": 1}))
+        run_checks(self.cfg, self.base, True)
+        self.assertEqual([r[0] for r in self.server.requests], ["/health/liveliness", "/spend/logs/v2"])
+
     def test_a_spend_key_without_permission_fails_that_check_only(self) -> None:
         self.server.route("/health/liveliness", ok("I'm alive!"))
         self.server.route("/spend/logs/v2", (403, {}, {}))
