@@ -40,14 +40,16 @@ make check
 
 ## Sign your commits (DCO)
 
-Every commit must carry a `Signed-off-by` line with your name and email. By adding it you certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/): you wrote the change, or you have the right to submit it under the project license.
+Contributors from outside the project sign every commit. Maintainers (listed in [CODEOWNERS](.github/CODEOWNERS)) do not need to.
+
+A signed commit carries a `Signed-off-by` line with your name and email. By adding it you certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/): you wrote the change, or you have the right to submit it under the project license.
 
 ```bash
 git commit -s                       # adds the line
 git rebase --signoff origin/develop # adds it to the commits of your branch
 ```
 
-Only a person can certify. If an agent wrote the commit, review it and sign it off yourself. The rule applies to new commits; older history is not rewritten.
+Only a person can certify. If an agent wrote the commit, review it and sign it off yourself. CI does not check the line; a maintainer does in review.
 
 ## Changelog
 
