@@ -502,7 +502,7 @@ from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, Ter
 from hbench.termination import classify_agent  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, GradePlan, grade_plan  # noqa: E402
 from hbench.results import HEARTBEAT_FILE, Heartbeat, ResumeError, RunWriter, apply_gateway_costs  # noqa: E402
-from hbench.results import locked_append  # noqa: E402
+from hbench.results import locked_append, rewrite_locked  # noqa: E402
 from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noqa: E402
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
@@ -1583,19 +1583,27 @@ def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) 
     for row in logs:
         for t in row_tags(row):
             by_tag.setdefault(t, []).append(row)
-    matched = 0
+    matched = total = 0
     spend_by_tag = {}
-    for r in runs:
-        hits = by_tag.get(r.get("run_tag"), [])
-        if hits:
-            matched += 1
-            r["cost_litellm"] = sum(num(h, "spend") for h in hits)
-            spend_by_tag[r["run_tag"]] = r["cost_litellm"]
-            r["litellm_requests"] = len(hits)
-            r["litellm_prompt_tokens"] = sum(num(h, "prompt_tokens") for h in hits)
-            r["litellm_completion_tokens"] = sum(num(h, "completion_tokens") for h in hits)
-    results_path.write_text("".join(json.dumps(r) + "\n" for r in runs))
-    print(f"LiteLLM: {len(logs)} log rows, {matched}/{len(runs)} runs matched by tag")
+
+    def with_spend(text: str) -> str:
+        """The rows as they are now: other workers may have appended while the spend logs were read."""
+        nonlocal matched, total
+        current = list(json_lines(text))
+        total = len(current)
+        for r in current:
+            hits = by_tag.get(r.get("run_tag"), [])
+            if hits:
+                matched += 1
+                r["cost_litellm"] = sum(num(h, "spend") for h in hits)
+                spend_by_tag[r["run_tag"]] = r["cost_litellm"]
+                r["litellm_requests"] = len(hits)
+                r["litellm_prompt_tokens"] = sum(num(h, "prompt_tokens") for h in hits)
+                r["litellm_completion_tokens"] = sum(num(h, "completion_tokens") for h in hits)
+        return "".join(json.dumps(r) + "\n" for r in current)
+
+    rewrite_locked(results_path, with_spend)
+    print(f"LiteLLM: {len(logs)} log rows, {matched}/{total} runs matched by tag")
     print(f"contract: {apply_gateway_costs(results_path.parent, spend_by_tag)} trials updated")
     if matched < len(tagged):
         print(
@@ -6445,7 +6453,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import IO, Any, Self, TextIO
+from typing import IO, Any, Self, TextIO, cast
 
 from hbench.core.models import ContractError, Costs, RunInfo, TrialResult, TrialStatus
 
@@ -6483,7 +6491,7 @@ def locked_append(path: Path, text: str) -> None:
     """Append `text` to `path` under an exclusive `flock`: write, flush, `fsync`, unlock. Workers on one run directory
     take turns, so no line is ever torn or interleaved (ADR 0012; it needs a filesystem where `flock` works). Under the
     lock no live writer is mid-write, so a last line without its newline was cut short by a crash: it is dropped."""
-    with path.open("a+b") as f, _exclusive(f):
+    with _locked_file(path, "a+b") as f:
         size = os.fstat(f.fileno()).st_size
         if size:
             f.seek(size - 1)
@@ -6510,6 +6518,23 @@ class LogCursor:
 
 
 @contextlib.contextmanager
+def _locked_file(path: Path, mode: str) -> Iterator[IO[Any]]:
+    """Open `path` under an exclusive `flock`. A rewrite replaces the file, so a writer that waited for the lock of
+    the old one opens the new one instead of writing where no reader looks."""
+    while True:
+        with path.open(mode) as f, _exclusive(f):
+            if os.stat(path).st_ino == os.fstat(f.fileno()).st_ino:
+                yield f
+                return
+
+
+def rewrite_locked(path: Path, change: Callable[[str], str]) -> None:
+    """Replace the text of the line file `path` with `change(text)`; appenders wait, so no line is lost."""
+    with _locked_file(path, "r") as f:
+        atomic_write(path, change(f.read()))
+
+
+@contextlib.contextmanager
 def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
     """Open the line file `path` for reading and appending under an exclusive `flock` and yield it with its complete
     lines. Under the lock no live writer is mid-write, so anything after the last newline was cut short by a crash and
@@ -6518,7 +6543,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
     Only the lines added since the `cursor`'s last read come back, so a long file is not read again for every line.
     A file that shrank or was replaced (another inode) is read from the start: `cursor.fresh` is True and
     `cursor.ids` and `cursor.errors` are emptied; the caller refills it from the lines it gets."""
-    with path.open("a+") as f, _exclusive(f):
+    with _locked_file(path, "a+") as f:
         stat = os.fstat(f.fileno())
         start = cursor.offset if cursor.inode == stat.st_ino and cursor.offset <= stat.st_size else 0
         f.seek(start)
@@ -6531,7 +6556,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
             cursor.ids.clear()
             cursor.errors.clear()
         cursor.fresh, cursor.inode, cursor.offset = start == 0, stat.st_ino, end
-        yield f, complete
+        yield cast(TextIO, f), complete
 
 
 @contextlib.contextmanager
@@ -6734,14 +6759,15 @@ def apply_gateway_costs(out_dir: Path, costs_by_tag: Mapping[str, float]) -> int
     valid = _valid_costs(costs_by_tag)
     updated = 0
     for path in sorted(out_dir.glob("*/trials.jsonl")):
-        try:
-            trials, matched = _rewritten(path, valid)
-        except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
-            print(f"warning: {path} skipped, not valid trial data: {e}")
-            continue
-        if matched:
-            atomic_write(path, "".join(json.dumps(t.to_dict()) + "\n" for t in trials))
-            updated += matched
+        with _locked_file(path, "r"):
+            try:
+                trials, matched = _rewritten(path, valid)
+            except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
+                print(f"warning: {path} skipped, not valid trial data: {e}")
+                continue
+            if matched:
+                atomic_write(path, "".join(json.dumps(t.to_dict()) + "\n" for t in trials))
+                updated += matched
     return updated
 
 
