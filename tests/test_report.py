@@ -128,6 +128,12 @@ def pair_trials(
 
 
 class StatisticsTests(unittest.TestCase):
+    def test_latency_percentiles_come_from_the_trials_of_the_pair(self) -> None:
+        rows = [fixtures.run_row(rep=i, wall_s=float(w)) for i, w in enumerate((5, 100, 7, 6), 1)]
+        (entry,) = aggregate(trials_from_rows(rows), "auto")
+        self.assertEqual((entry.latency_p50_s, entry.latency_p95_s), (6.0, 100.0))
+        self.assertIn("| 30 | 6 | 100 |", render(trials_from_rows(rows)))
+
     def test_three_reps_get_interval_and_pass_estimators(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True, True, False]), "auto")
         low, high = wilson_interval(2, 3)
@@ -426,7 +432,7 @@ class ToolCallStatisticsTests(unittest.TestCase):
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
         self.assertEqual(
-            [f.name for f in fields(entry)][-7:],
+            [f.name for f in fields(entry)][-9:],
             [
                 "tool_calls_per_run",
                 "tool_calls_per_solved",
@@ -435,6 +441,8 @@ class ToolCallStatisticsTests(unittest.TestCase):
                 "rerun_disagreement",
                 "cost_known",
                 "cost_partial",
+                "latency_p50_s",
+                "latency_p95_s",
             ],
         )
 
@@ -653,10 +661,10 @@ class NoiseColumnTests(unittest.TestCase):
         write_csv(aggregate(self.trials(2, 4), "auto"), path)
         header, row = path.read_text().splitlines()
         columns = header.split(",")
-        self.assertEqual(columns[-5:-2], ["errors", "wasted_cost", "rerun_disagreement"])
-        self.assertEqual(row.split(",")[-3], "0.2")
+        self.assertEqual(columns[-7:-4], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-5], "0.2")
         write_csv(aggregate(self.trials(1, 0), "auto"), path)
-        self.assertEqual(path.read_text().splitlines()[1].split(",")[-3], "")
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-5], "")
 
 
 if __name__ == "__main__":

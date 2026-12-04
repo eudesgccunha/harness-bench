@@ -11,6 +11,7 @@ from hbench.stats import (
     mcnemar_exact,
     mean_over_tasks,
     pareto_front,
+    percentile,
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
@@ -108,6 +109,23 @@ class McNemarTests(unittest.TestCase):
         self.assertEqual(mcnemar_exact(0, 6), 0.03125)
         self.assertEqual(mcnemar_exact(3, 3), 1.0)
         self.assertEqual(mcnemar_exact(0, 0), 1.0)
+
+
+class PercentileTests(unittest.TestCase):
+    def test_the_nearest_rank_is_always_one_of_the_values(self) -> None:
+        values = [40.0, 10.0, 30.0, 20.0]
+        self.assertEqual((percentile(values, 0.5), percentile(values, 0.95)), (20.0, 40.0))
+
+    def test_p95_of_twenty_values_leaves_one_above(self) -> None:
+        self.assertEqual(percentile([float(n) for n in range(1, 21)], 0.95), 19.0)
+
+    def test_one_value_is_every_percentile(self) -> None:
+        self.assertEqual((percentile([7.0], 0.0), percentile([7.0], 1.0)), (7.0, 7.0))
+
+    def test_no_value_or_a_level_outside_zero_to_one_is_refused(self) -> None:
+        for values, level in (([], 0.5), ([1.0], 1.5), ([1.0], -0.1)):
+            with self.subTest(values=values, level=level), self.assertRaises(ValueError):
+                percentile(values, level)
 
 
 class ParetoTests(unittest.TestCase):
