@@ -63,7 +63,7 @@ from hbench.sinks.feed import SinkFeed  # noqa: E402
 from hbench.sandboxes import Sandbox, SandboxError  # noqa: E402
 from hbench.suites import SuiteError  # noqa: E402
 
-VERSION = "0.1.0"
+VERSION = "0.1.0rc1"
 
 # The parsers live in `hbench.runners`. They are re-exported under the legacy names.
 parse_claude: ParseUsage = _runners.parse_claude

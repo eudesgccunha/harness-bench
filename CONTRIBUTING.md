@@ -68,6 +68,8 @@ git push origin vX.Y.Z
 gh release create vX.Y.Z --verify-tag --title "vX.Y.Z" --notes-file <(awk '/^## X.Y.Z /{f=1;next} /^## /{f=0} f' CHANGELOG.md)
 ```
 
+For a release candidate, the version is `X.Y.ZrcN` ([PEP 440](https://peps.python.org/pep-0440/)), the tag is `vX.Y.Z-rcN`, the changelog heading is `## X.Y.ZrcN (pre-release, date)` and `gh release create` also gets `--prerelease`.
+
 A published tag is not moved. A fix gets a new version.
 
 ## Conduct
