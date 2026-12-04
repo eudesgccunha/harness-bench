@@ -38,6 +38,25 @@ make check
 - Never commit `config*.json` (except the examples), `results*/`, `.cache/`, secrets, internal URLs or real agent output.
 - Keep a pull request focused. Do not mix unrelated changes.
 
+## Sign your commits (DCO)
+
+Every commit must carry a `Signed-off-by` line with your name and email. By adding it you certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/): you wrote the change, or you have the right to submit it under the project license.
+
+```bash
+git commit -s                       # adds the line
+git rebase --signoff origin/develop # adds it to the commits of your branch
+```
+
+Only a person can certify. If an agent wrote the commit, review it and sign it off yourself. The rule applies to new commits; older history is not rewritten.
+
+## Changelog
+
+A change that a user can notice gets a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
+
+## Conduct
+
+Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Using AI to write a contribution
 
 AI assistance is fine. Submitting what you do not understand is not. You must be able to explain what your change does and how it fits the rest of the system, or the pull request will be closed.

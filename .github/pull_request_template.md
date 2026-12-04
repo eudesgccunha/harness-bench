@@ -12,6 +12,8 @@ Link the issue. Say what you hit, not what could theoretically go wrong.
 - [ ] `HARNESS_BENCH.md` is regenerated if the generator or the tests changed
 - [ ] No secrets, `config*.json`, `results*/` or real agent output in the change
 - [ ] Goldens regenerated only for an intended behavior change, and I say so here
+- [ ] My commits carry `Signed-off-by` ([DCO](../blob/develop/CONTRIBUTING.md))
+- [ ] `CHANGELOG.md` has a line, if a user can notice the change
 
 ## Summary in my own words
 
