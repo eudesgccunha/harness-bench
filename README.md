@@ -69,7 +69,7 @@ Details in the "Security" section of [`HARNESS_BENCH.md`](HARNESS_BENCH.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) (commits are signed off under the DCO), the [Code of Conduct](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md) and the [changelog](CHANGELOG.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) (external contributors sign off their commits under the DCO), the [Code of Conduct](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md) and the [changelog](CHANGELOG.md).
 
 ## License
 
