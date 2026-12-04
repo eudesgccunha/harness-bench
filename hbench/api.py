@@ -24,7 +24,7 @@ from types import ModuleType
 from typing import Any
 
 from hbench import config as configuration
-from hbench import errors
+from hbench import errors, planning
 from hbench.core.models import RunInfo, TrialResult, TrialSpec
 from hbench.profiles import apply_litellm_profile
 from hbench.results import ResumeError, RunWriter, read_run, trial_lock
@@ -152,18 +152,17 @@ def plan(
     sha = _config_hash(config)
     if run.config_sha256 != sha:
         raise RunError(f"the config changed since run {run.run_id} started; use the config it started with")
-    engine = _engine()
     return [
         TrialSpec(
             run_id=run.run_id,
-            trial_id=engine.planned_trial_id(run.run_id, planned),
+            trial_id=planning.planned_trial_id(run.run_id, planned),
             task_id=planned.task["id"],
             harness=planned.hname,
             model=planned.model,
             rep=planned.rep,
             config_sha256=sha,
         )
-        for planned in engine.planned_trials(config.cfg, only, count)
+        for planned in planning.planned_trials(config.cfg, only, count)
     ]
 
 
@@ -179,10 +178,10 @@ def parse_spec(text: str) -> TrialSpec:
         raise SpecError(f"not a valid trial spec: {e}") from e
 
 
-def _resolve(config: Config, spec: TrialSpec) -> Any:
-    """The engine's planned trial that `spec` names. Raises `SpecError` unless the config hash, the task, the harness,
+def _resolve(config: Config, spec: TrialSpec) -> planning.Planned:
+    """The planned trial that `spec` names. Raises `SpecError` unless the config hash, the task, the harness,
     the pair and the recomputed `trial_id` all agree with this config. Reads no file."""
-    engine, cfg = _engine(), config.cfg
+    cfg = config.cfg
     if spec.config_sha256 != _config_hash(config):
         raise SpecError("config_sha256 is not the hash of this config: the worker must use the config of the plan")
     task = next((t for t in cfg["tasks"] if t["id"] == spec.task_id), None)
@@ -193,8 +192,8 @@ def _resolve(config: Config, spec: TrialSpec) -> Any:
     pair = next((p for p in cfg["matrix"] if (p["harness"], p["model"]) == (spec.harness, spec.model)), None)
     if pair is None:
         raise SpecError(f"{spec.harness!r} with model {spec.model!r} is not a pair of the matrix")
-    planned = engine.planned_trial(cfg, pair, task, spec.rep)
-    if engine.planned_trial_id(spec.run_id, planned) != spec.trial_id:
+    planned = planning.planned_trial(cfg, pair, task, spec.rep)
+    if planning.planned_trial_id(spec.run_id, planned) != spec.trial_id:
         raise SpecError("trial_id is not the one this config gives the trial")
     return planned
 
@@ -204,7 +203,7 @@ def _recorded(trials: Sequence[TrialResult], spec: TrialSpec) -> TrialResult | N
     return next((t for t in trials if t.trial_id == spec.trial_id and t.scored), None)
 
 
-def _check_in_plan(config: Config, spec: TrialSpec, planned: Any, info: RunInfo) -> None:
+def _check_in_plan(config: Config, spec: TrialSpec, planned: planning.Planned, info: RunInfo) -> None:
     """The trial must belong to the run: its target is one of the run's targets (`--only` left the others out) and its
     repetition is within the reps the run planned (a run of an older version did not record them: the config's)."""
     target = (spec.harness, planned.runner.version(), spec.model)

@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +39,7 @@ from hbench import attempt, cli, config, execution, report, textsafe, workspace 
 from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
-from hbench.core.ids import new_run_id, trial_id  # noqa: E402
+from hbench.core.ids import new_run_id  # noqa: E402
 from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
 from hbench.termination import classify_agent  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, GradePlan, grade_plan  # noqa: E402
@@ -55,6 +55,7 @@ from hbench.config import config_hash, expand_suites, load_config_suites, report
 from hbench.config import suite_version_of, uses_judge, validate_and_warn  # noqa: E402
 from hbench.env import base_env, expand_env, require_env_ref, spend_key_vars  # noqa: E402
 from hbench.errors import ConfigError, exit_on_config_error  # noqa: E402
+from hbench.planning import Planned, planned_trial_id, planned_trials  # noqa: E402
 from hbench.plugins import PluginError, redactor_for  # noqa: E402
 from hbench.runners.base import HarnessRunner, ParseUsage, build_argv  # noqa: E402
 from hbench.sinks.base import Sink  # noqa: E402
@@ -323,43 +324,6 @@ class _Matrix:
     sinks: SinkFeed
 
 
-@dataclass(frozen=True)
-class _Planned:
-    """One trial of the matrix, before it runs."""
-
-    task: Mapping[str, Any]
-    harness: Mapping[str, Any]
-    hname: str
-    model: str
-    rep: int
-    runner: HarnessRunner
-    price: Mapping[str, Any] | None
-
-
-def planned_trials(cfg: Mapping[str, Any], only: Sequence[str] | None, reps: int) -> Iterator[_Planned]:
-    """Every trial of the matrix in run order: pairs, then tasks, then repetitions."""
-    for pair in cfg["matrix"]:
-        if only and pair["harness"] not in only:
-            continue
-        for task in cfg["tasks"]:
-            for rep in range(1, reps + 1):
-                yield planned_trial(cfg, pair, task, rep)
-
-
-def planned_trial(cfg: Mapping[str, Any], pair: Mapping[str, Any], task: Mapping[str, Any], rep: int) -> _Planned:
-    """The trial of one matrix pair, one task and one repetition."""
-    hname, model = pair["harness"], pair["model"]
-    harness = cfg["harnesses"][hname]
-    price = cfg.get("prices", {}).get(pair.get("price", model))
-    return _Planned(task, harness, hname, model, rep, runner_for(harness), price)
-
-
-def planned_trial_id(run_id: str, planned: _Planned) -> str:
-    """The `trial_id` the trial will have in `trials.jsonl`: known before it runs, so resume can match it."""
-    target = Target(harness=planned.hname, harness_version=planned.runner.version(), model=planned.model, params={})
-    return trial_id(run_id, planned.task["id"], target.target_id, planned.rep)
-
-
 def open_resumed_run(out_dir: Path, run_id: str, cfg: Mapping[str, Any], force: bool) -> RunWriter:
     """The writer of the run `run_id` for `--resume`. Exits with a message when the run cannot be resumed: it does not
     exist, its files are invalid, the config is not the one it ran with, or a live process still holds it."""
@@ -490,7 +454,7 @@ def sink_feed(cfg: Mapping[str, Any], base: Path) -> SinkFeed:
 
 
 def run_trial_isolated(
-    cfg: Mapping[str, Any], base: Path, writer: RunWriter, planned: _Planned, tid: str
+    cfg: Mapping[str, Any], base: Path, writer: RunWriter, planned: Planned, tid: str
 ) -> TrialResult:
     """One trial of a run that other workers share (ADR 0012): its own private work dir (unless `work_dir` is set),
     its own private baseline git dir, its own sandbox session and its own sink feed, all gone when it returns or
@@ -553,12 +517,12 @@ def classify_agent_end(runner: HarnessRunner, rc: int, timed_out: bool, stdout: 
     return classify_agent(rc, timed_out, stdout, stderr, hint)
 
 
-def _trial_tag(planned: _Planned) -> str:
+def _trial_tag(planned: Planned) -> str:
     parts = (planned.task["id"], planned.hname, planned.model)
     return "__".join(textsafe.safe(part) for part in parts) + f"__r{planned.rep}"
 
 
-def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
+def _attempt_trial(m: _Matrix, planned: Planned, tid: str) -> _Attempt:
     """One attempt at a trial (`hbench.attempt`, with the agent) and its legacy row."""
     task, h, hname, model, rep = planned.task, planned.harness, planned.hname, planned.model, planned.rep
     runner, price = planned.runner, planned.price
@@ -656,7 +620,7 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
     return _Attempt(row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason, lost=bool(lost))
 
 
-def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
+def _run_trial(m: _Matrix, planned: Planned, tid: str) -> TrialResult:
     """One trial: an attempt, then its two result rows (`trials.jsonl` first, flushed to disk, so a crash between the
     two can only lose the legacy row)."""
     task, runner = planned.task, planned.runner
