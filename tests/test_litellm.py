@@ -15,6 +15,8 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench.errors import ConfigError
+from hbench import config as hbconfig
 import harness_bench_litellm as hbl
 
 KEY = "k-test"
@@ -149,9 +151,9 @@ class ReconcileTests(ServerTestCase):
             with self.assertRaises(SystemExit, msg=repr(key)) as cm:
                 hb.cmd_reconcile(mock.Mock(), self.cfg, self.base)
             self.assertIn("litellm.api_key must name an environment variable", str(cm.exception.code))
-            with self.assertRaises(SystemExit, msg=repr(key)) as cm:
-                hb.validate_config(dict(fixtures.fake_config({}), litellm=self.cfg["litellm"]))
-            self.assertIn("litellm.api_key must name an environment variable", str(cm.exception.code))
+            with self.assertRaises(ConfigError, msg=repr(key)) as refused:
+                hbconfig.validate_config(dict(fixtures.fake_config({}), litellm=self.cfg["litellm"]))
+            self.assertIn("litellm.api_key must name an environment variable", str(refused.exception))
 
     def test_empty_key_exits(self) -> None:
         self.cfg["litellm"]["api_key"] = "${HB_SURELY_UNSET_VAR}"

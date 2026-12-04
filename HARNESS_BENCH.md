@@ -473,7 +473,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import secrets
 import shlex
 import shutil
@@ -493,11 +492,11 @@ from typing import Any
 if sys.version_info < (3, 12):
     sys.exit("Python 3.12+ required")
 
-from hbench import attempt, cli, execution, report, textsafe, workspace  # noqa: E402
+from hbench import attempt, cli, config, execution, report, textsafe, workspace  # noqa: E402
 from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
-from hbench.core.ids import new_run_id, sha256_json, trial_id  # noqa: E402
+from hbench.core.ids import new_run_id, trial_id  # noqa: E402
 from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
 from hbench.termination import classify_agent  # noqa: E402
 from hbench.graders import GRADERS as GRADERS, GradePlan, grade_plan  # noqa: E402
@@ -507,14 +506,18 @@ from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noq
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
 from hbench.judge import GatewayJudge, Judge, JudgeError  # noqa: E402
-from hbench.net import NoRedirect, url_allowed  # noqa: E402
+from hbench.net import NoRedirect, check_litellm_url  # noqa: E402
+from hbench.config import JUDGE_MAX_ARTIFACT_BYTES, JUDGE_TIMEOUT, check_cost_source, check_judge_section  # noqa: E402
+from hbench.config import config_hash, expand_suites, load_config_suites, report_options  # noqa: E402
+from hbench.config import suite_version_of, uses_judge, validate_and_warn  # noqa: E402
+from hbench.env import base_env, expand_env, require_env_ref, spend_key_vars  # noqa: E402
+from hbench.errors import ConfigError, exit_on_config_error  # noqa: E402
 from hbench.plugins import PluginError, redactor_for  # noqa: E402
 from hbench.runners.base import HarnessRunner, ParseUsage, build_argv  # noqa: E402
-from hbench.sinks import sink_secret_vars, sinks_for  # noqa: E402
 from hbench.sinks.base import Sink  # noqa: E402
 from hbench.sinks.feed import SinkFeed  # noqa: E402
-from hbench.sandboxes import Sandbox, SandboxError, sandbox_for  # noqa: E402
-from hbench.suites import SUITE_ONLY_KEYS, SUITE_PATH_KEYS, Suite, SuiteError, load_suite, suite_tasks  # noqa: E402
+from hbench.sandboxes import Sandbox, SandboxError  # noqa: E402
+from hbench.suites import SuiteError  # noqa: E402
 
 VERSION = "0.0.0"
 
@@ -528,10 +531,6 @@ parse_null: ParseUsage = _runners.parse_null
 
 
 # ---------------------------------------------------------------- helpers
-
-
-def expand_env(value: str) -> str:
-    return re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m.group(1), ""), value)
 
 
 # ---------------------------------------------------------------- cost
@@ -553,241 +552,19 @@ def computed_cost(u: Mapping[str, Any], price: Mapping[str, Any] | None) -> floa
 
 # ---------------------------------------------------------------- safety helpers
 
-# Environment the agent and the setup/test commands get. Everything else (cloud
-# credentials, tokens, SSH agent, the LiteLLM spend key) stays out unless a harness
-# names it explicitly in its "env" block.
-BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR")
-
-
-def env_var_names(value: str | None) -> set[str]:
-    return set(re.findall(r"\$\{(\w+)\}", value or ""))
-
-
-def base_env(cfg: Mapping[str, Any]) -> dict[str, str]:
-    env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
-    for k in cfg.get("env_passthrough", []):
-        if k in os.environ:
-            env[k] = os.environ[k]
-    for k in spend_key_vars(cfg):
-        env.pop(k, None)
-    return env
-
-
-def spend_key_vars(cfg: Mapping[str, Any]) -> set[str]:
-    """The environment variables that hold a gateway key (LiteLLM spend key, judge key, the header values of the sinks):
-    never given to an agent, always redacted."""
-    judge = cfg.get("judge")
-    judge_key = judge.get("api_key") if isinstance(judge, Mapping) else None
-    return (
-        env_var_names((cfg.get("litellm") or {}).get("api_key"))
-        | env_var_names(judge_key if isinstance(judge_key, str) else None)
-        | sink_secret_vars(cfg)
-    )
-
-
-def require_env_ref(value: object, name: str) -> None:
-    """Exits unless `value` is exactly one `${VAR}` reference. A key written into the config is not in the
-    environment, so the redaction of logs and the filter of the agent's environment would never know it."""
-    if not isinstance(value, str) or not re.fullmatch(r"\$\{\w+\}", value):
-        sys.exit(
-            f"{name} must name an environment variable, written exactly ${{VAR}}; "
-            "a key written in the config is never redacted"
-        )
-
-
-def check_cost_source(name: str) -> None:
-    if name not in report.COST_SOURCES:
-        sys.exit(f"invalid cost_source {name!r}: use one of {', '.join(report.COST_SOURCES)}")
-
-
-def report_options(cfg: Mapping[str, Any]) -> tuple[float, float]:
-    """`(recommend_within_pp, target_ci_width)` from the config, validated; exits with a message naming the key."""
-    pp = cfg.get("recommend_within_pp", 5)
-    width = cfg.get("target_ci_width", 0.2)
-    if isinstance(pp, bool) or not isinstance(pp, int | float) or not 0 <= pp <= 100:
-        sys.exit(f"invalid recommend_within_pp {pp!r}: use a number from 0 to 100")
-    if isinstance(width, bool) or not isinstance(width, int | float) or not 0 < width <= 1:
-        sys.exit(f"invalid target_ci_width {width!r}: use a number above 0 and up to 1")
-    return pp, width
-
-
-def load_config_suites(cfg: Mapping[str, Any], base: Path) -> list[Suite]:
-    """The suites listed in the config's `suites` key (directories relative to the config).
-    Raises `SuiteError` naming the entry and the problem."""
-    entries = cfg.get("suites", [])
-    if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
-        raise SuiteError("suites must be a list of suite directories")
-    loaded = []
-    for entry in entries:
-        try:
-            loaded.append(load_suite(base / entry))
-        except SuiteError as e:
-            raise SuiteError(f"suite {entry}: {e}") from e
-    return loaded
-
-
-def check_config_tasks(cfg: Mapping[str, Any]) -> None:
-    """Exits when a config task carries a key only a suite task has: the engine reads `suite` to tell suite tasks
-    (someone else's data, with a narrower git policy) from the user's own, so a config task must not set it."""
-    for task in cfg.get("tasks", []):
-        reserved = sorted(SUITE_ONLY_KEYS & task.keys())
-        if reserved:
-            sys.exit(f"task {task.get('id')!r}: key(s) {', '.join(reserved)} are reserved for suite tasks; remove them")
-
-
-def expand_suites(cfg: Mapping[str, Any], base: Path) -> Mapping[str, Any]:
-    """`cfg` with the tasks of its suites appended to `tasks`. A config without `suites` is returned as it is.
-    A task id used twice (two suites of one name, or a config task with the id of a suite task) exits naming both."""
-    check_config_tasks(cfg)
-    try:
-        suites = load_config_suites(cfg, base)
-    except SuiteError as e:
-        sys.exit(str(e))
-    if not suites:
-        return cfg
-    tasks = list(cfg.get("tasks", []))
-    origin = {task["id"]: "config tasks" for task in tasks}
-    for suite in suites:
-        for task in suite_tasks(suite):
-            if task["id"] in origin:
-                sys.exit(f"duplicate task id {task['id']!r}: defined in {origin[task['id']]} and in suite {suite.path}")
-            origin[task["id"]] = f"suite {suite.path}"
-            tasks.append(task)
-    return {**cfg, "tasks": tasks}
-
-
-def valid_task_id(task: Mapping[str, Any]) -> bool:
-    """A config task id is one safe name. A suite task id is `<suite>/<task>`, each part a safe name."""
-    task_id = str(task["id"])
-    parts = task_id.split("/") if "suite" in task else [task_id]
-    if "suite" in task and (len(parts) != 2 or not all(parts)):
-        return False
-    return not any(textsafe.SAFE_NAME.search(part) or part.startswith(".") for part in parts)
-
-
-JUDGE_KEYS = frozenset({"base_url", "api_key", "model", "timeout", "max_artifact_bytes", "calibration", "redactor"})
-JUDGE_TIMEOUT = 120
-JUDGE_MAX_ARTIFACT_BYTES = 200_000
 MAX_JUDGE_REPLY_BYTES = 1_000_000
 
 
-def uses_judge(cfg: Mapping[str, Any]) -> bool:
-    """Whether a task of `cfg` has an `llm_rubric` grader, the only reason the engine ever calls the judge."""
-    return any(
-        isinstance(grader, Mapping) and grader.get("type") == "llm_rubric"
-        for task in cfg.get("tasks", [])
-        for grader in (task.get("graders") if isinstance(task.get("graders"), list) else [])
-    )
-
-
-def _judge_text(section: Mapping[str, Any], key: str) -> str:
-    """The required string `judge.<key>` with its `${VAR}` references expanded, which must not be empty."""
-    value = section.get(key)
-    if not isinstance(value, str) or not value:
-        sys.exit(f"judge.{key} must be a non-empty string")
-    expanded = expand_env(value)
-    if not expanded:
-        names = ", ".join(sorted(env_var_names(value))) or "the value"
-        sys.exit(f"judge.{key} is empty: set the environment variable {names}")
-    return expanded
-
-
-def validate_judge(cfg: Mapping[str, Any]) -> None:
-    """`check_judge_section`, but only for a config with an `llm_rubric` task: without one the engine never reads
-    the section."""
-    if uses_judge(cfg):
-        check_judge_section(cfg)
-
-
-def check_judge_section(cfg: Mapping[str, Any]) -> None:
-    """Exits unless the `judge` section of `cfg` is complete and its URL passes the rule of `check_litellm_url`."""
-    section = cfg.get("judge")
-    if not isinstance(section, Mapping):
-        sys.exit(
-            "the config needs a 'judge' object with base_url, api_key and model (llm_rubric and judge calibrate use it)"
-        )
-    unknown = sorted(set(section) - JUDGE_KEYS)
-    if unknown:
-        sys.exit(f"judge: unknown key(s) {', '.join(unknown)}")
-    check_litellm_url(_judge_text(section, "base_url"), "judge.base_url")
-    require_env_ref(section.get("api_key"), "judge.api_key")
-    _judge_text(section, "api_key")
-    if not isinstance(section.get("model"), str) or not section["model"]:
-        sys.exit("judge.model must be a non-empty string")
-    timeout = section.get("timeout", JUDGE_TIMEOUT)
-    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
-        sys.exit(f"judge.timeout must be a number of seconds above 0, got {timeout!r}")
-    limit = section.get("max_artifact_bytes", JUDGE_MAX_ARTIFACT_BYTES)
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        sys.exit(f"judge.max_artifact_bytes must be a whole number above 0, got {limit!r}")
-    for key in ("calibration", "redactor"):
-        if key in section and (not isinstance(section[key], str) or not section[key]):
-            sys.exit(f"judge.{key} must be a non-empty string")
-
-
-def validate_config(cfg: Mapping[str, Any]) -> None:
-    check_cost_source(cfg.get("cost_source", "auto"))
-    if cfg.get("litellm"):
-        require_env_ref(cfg["litellm"].get("api_key"), "litellm.api_key")
-    report_options(cfg)
-    file_names: dict[str, str] = {}
-    for task in cfg["tasks"]:
-        if not valid_task_id(task):
-            sys.exit(f"invalid task id {task['id']!r}: use only letters, digits, _ . - (no leading dot)")
-        if file_names.setdefault(textsafe.safe(task["id"]), task["id"]) != task["id"]:
-            other = file_names[textsafe.safe(task["id"])]
-            sys.exit(f"task ids {other!r} and {task['id']!r} would share the same file names")
-        for field in ("repo", "ref"):
-            if str(task.get(field, "")).startswith("-"):
-                sys.exit(f"task {task['id']}: {field} must not start with '-'")
-        for p in task.get("protected_paths", []):
-            if Path(p).is_absolute() or ".." in Path(p).parts:
-                sys.exit(f"task {task['id']}: protected path {p!r} must be relative, without '..'")
-        try:
-            grade_plan(task)
-        except ValueError as e:
-            sys.exit(f"task {task['id']}: {e}")
-        if (
-            task.get("hidden_tests")
-            and "graders" in task
-            and not any(g.get("type") == "hidden_tests" for g in task["graders"])
-        ):
-            print(
-                f"warning: task {task['id']} sets 'hidden_tests' but its graders have no hidden_tests grader: ignored"
-            )
-    for name, harness in cfg["harnesses"].items():
-        if textsafe.SAFE_NAME.search(name):
-            sys.exit(f"invalid harness name {name!r}")
-        try:
-            runner_for(harness)
-        except ValueError as e:
-            sys.exit(f"harness {name}: {e}")
-    validate_judge(cfg)
-    make_sandbox(cfg)  # exits with a message for a bad `sandbox` section (a tag instead of a digest, bad limits)
-    make_sinks(cfg, Path())  # likewise for `sinks`; building a sink does no I/O, so the base only matters to `run`
-    leaked = spend_key_vars(cfg) & (
-        set(cfg.get("env_passthrough", []))
-        | {v for h in cfg["harnesses"].values() for val in h.get("env", {}).values() for v in env_var_names(val)}
-    )
-    if leaked:
-        sys.exit(f"LiteLLM spend key {sorted(leaked)} must not be passed to agents")
-
-
 def make_sandbox(cfg: Mapping[str, Any]) -> Sandbox:
-    """The sandbox of the config (ADR 0010); exits with a message when its section is invalid. Its helper commands
-    (`docker rm`) go through `run_proc` with the env allowlist, like every other command."""
-    try:
-        return sandbox_for(cfg, execution.run_proc, base_env(cfg))
-    except ValueError as e:  # SandboxError and PluginError
-        sys.exit(f"sandbox: {e}")
+    """The sandbox of the config (ADR 0010); exits with a message when its section is invalid."""
+    with exit_on_config_error():
+        return config.make_sandbox(cfg)
 
 
 def make_sinks(cfg: Mapping[str, Any], base: Path) -> list[Sink]:
     """The sinks of the config (ADR 0011); exits with a message when a `sinks` entry is invalid."""
-    try:
-        return sinks_for(cfg, base)
-    except ValueError as e:  # SinkError and PluginError
-        sys.exit(f"sinks: {e}")
+    with exit_on_config_error():
+        return config.make_sinks(cfg, base)
 
 
 def is_sandboxed(cfg: Mapping[str, Any]) -> bool:
@@ -858,26 +635,6 @@ def holds_token(directory: Path, token: object) -> bool:
         return isinstance(token, str) and bool(token) and (directory / OWNER_MARK_FILE).read_text() == token
     except OSError:
         return False
-
-
-def stable_task(task: Mapping[str, Any]) -> dict[str, Any]:
-    """`task` as it enters the hash of a run. A suite task's directories are relative to its suite directory, so the
-    hash does not depend on the checkout path. A git URL stays as it is."""
-    if "suite" not in task:
-        return dict(task)
-    root = Path(task["suite_dir"])
-    stable = {k: v for k, v in task.items() if k != "suite_dir"}
-    for key in SUITE_PATH_KEYS:
-        if key in stable and Path(stable[key]).is_relative_to(root):
-            stable[key] = Path(stable[key]).relative_to(root).as_posix()
-    return stable
-
-
-def suite_version_of(tasks: Sequence[Mapping[str, Any]]) -> str:
-    """What `RunInfo.suite_version` records: the hash of the tasks, led by `name@version,...` when suites ran."""
-    labels = list(dict.fromkeys(t["suite_label"] for t in tasks if "suite" in t))
-    digest = sha256_json([stable_task(t) for t in tasks])[:12]
-    return f"{','.join(labels)}+{digest}" if labels else digest
 
 
 @dataclass(frozen=True)
@@ -1060,11 +817,6 @@ def planned_trial_id(run_id: str, planned: _Planned) -> str:
     return trial_id(run_id, planned.task["id"], target.target_id, planned.rep)
 
 
-def config_hash(cfg: Mapping[str, Any]) -> str:
-    """The hash of the config as written (`${VAR}` references, not values; suite tasks left out)."""
-    return sha256_json({**cfg, "tasks": [t for t in cfg["tasks"] if "suite" not in t]})
-
-
 def open_resumed_run(out_dir: Path, run_id: str, cfg: Mapping[str, Any], force: bool) -> RunWriter:
     """The writer of the run `run_id` for `--resume`. Exits with a message when the run cannot be resumed: it does not
     exist, its files are invalid, the config is not the one it ran with, or a live process still holds it."""
@@ -1106,8 +858,9 @@ def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
 
 
 def _run_matrix(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path, git_root: Path) -> None:
-    cfg = expand_suites(cfg, base)
-    validate_config(cfg)
+    with exit_on_config_error():
+        cfg = expand_suites(cfg, base)
+        validate_and_warn(cfg)
     resume_id = getattr(args, "resume", None)
     if resume_id and args.dry_run:
         sys.exit("resume: --resume and --dry-run cannot be combined")
@@ -1410,15 +1163,9 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
 # ---------------------------------------------------------------- LiteLLM
 
 
-def check_litellm_url(base_url: str, name: str = "litellm.base_url") -> None:
-    """Exits unless `base_url` is https, or http to localhost. `name` is the setting shown in the message."""
-    if url_allowed(base_url):
-        return
-    sys.exit(f"{name} must use https (http only for localhost): {base_url}")
-
-
 def litellm_get(base_url: str, key: str, path: str, params: Mapping[str, Any]) -> Any:
-    check_litellm_url(base_url)
+    with exit_on_config_error():
+        check_litellm_url(base_url)
     url = base_url.rstrip("/") + path + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
     opener = urllib.request.build_opener(NoRedirect)
@@ -1433,8 +1180,8 @@ def judge_post(url: str, headers: Mapping[str, str], body: bytes, timeout: float
     any other failure (HTTP status, timeout, connection) is raised as it is for the judge to wrap."""
     try:
         check_litellm_url(url, "judge.base_url")
-    except SystemExit as e:
-        raise JudgeError(str(e.code)) from e
+    except ConfigError as e:
+        raise JudgeError(str(e)) from e
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     # `timeout` alone limits each socket operation, so a server that drips the status line, the headers or the body
     # never times out. urllib gives no hook before each operation, so the whole exchange runs in a daemon thread
@@ -1519,7 +1266,8 @@ def gateway_judge(section: Mapping[str, Any], secrets: Iterable[str], plugin: Ca
 def calibration_judge(cfg: Mapping[str, Any]) -> Judge:
     """The judge for `judge calibrate`: the config must have a valid `judge` section (checked here), whether or not
     a task uses it. Its redaction covers the same secrets as a run."""
-    check_judge_section(cfg)
+    with exit_on_config_error():
+        check_judge_section(cfg)
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
     return gateway_judge(cfg["judge"], secrets, load_redactor(cfg["judge"]))
 
@@ -1567,7 +1315,8 @@ def row_tags(r: Mapping[str, Any]) -> list[Any]:
 
 def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) -> None:
     lcfg = cfg.get("litellm") or sys.exit("config has no 'litellm' section")
-    require_env_ref(lcfg.get("api_key"), "litellm.api_key")
+    with exit_on_config_error():
+        require_env_ref(lcfg.get("api_key"), "litellm.api_key")
     base_url, key = expand_env(lcfg["base_url"]), expand_env(lcfg["api_key"])
     if not base_url or not key:
         sys.exit("litellm.base_url / litellm.api_key empty (check env vars)")
@@ -1664,8 +1413,9 @@ def cmd_report(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) -> 
     if not rows:
         sys.exit(f"no results in {results_path}")
     cost_source = getattr(args, "cost_source", None) or cfg.get("cost_source", "auto")
-    check_cost_source(cost_source)
-    within_pp, target_width = report_options(cfg)
+    with exit_on_config_error():
+        check_cost_source(cost_source)
+        within_pp, target_width = report_options(cfg)
     null_harnesses = {name for name, h in cfg.get("harnesses", {}).items() if h.get("parser") == "null"}
     trials = trials_from_rows(rows, warn=print)
     only = sorted(set(getattr(args, "report_only", None) or []))
@@ -4876,7 +4626,7 @@ def redactor_for(name: str, config: Mapping[str, Any]) -> Callable[[str], str]:
 
 ```python
 """The network rules every outgoing request follows: https (http only for localhost), no redirects, a total
-deadline and a cap on the reply that is read. `check_litellm_url` (the engine) and the OTLP sink share them."""
+deadline and a cap on the reply that is read. The engine and the OTLP sink share them."""
 
 import threading
 import urllib.error
@@ -4885,6 +4635,8 @@ import urllib.request
 from collections.abc import Mapping
 from email.message import Message
 from typing import IO
+
+from hbench.errors import ConfigError
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 MAX_REPLY_BYTES = 1_000_000
@@ -4898,6 +4650,12 @@ def url_allowed(url: str) -> bool:
     """Whether `url` is https, or http to localhost."""
     u = urllib.parse.urlparse(url)
     return u.scheme == "https" or (u.scheme == "http" and u.hostname in LOCAL_HOSTS)
+
+
+def check_litellm_url(base_url: str, name: str = "litellm.base_url") -> None:
+    """Raises `ConfigError` unless `base_url` is https, or http to localhost. `name` is the setting in the message."""
+    if not url_allowed(base_url):
+        raise ConfigError(f"{name} must use https (http only for localhost): {base_url}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -6188,7 +5946,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from hbench import config as configuration
 from hbench import execution
+from hbench.env import base_env, env_var_names, expand_env
+from hbench.errors import ConfigError
+from hbench.net import check_litellm_url
 from hbench.sandboxes import Sandbox
 from hbench.sandboxes.docker import DockerSandbox
 from hbench.suites import SuiteError
@@ -6205,29 +5967,29 @@ class Check:
 
 
 def run_checks(cfg: Mapping[str, Any], base: Path, network: bool, engine: ModuleType | None = None) -> list[Check]:
-    """Every check of `cfg` (as loaded from the config file in `base`). `engine` is the `harness_bench` module
-    (found like the CLI finds it when not given). An invalid config is one failed `config` check: nothing else can
-    be judged then."""
-    if engine is None:
-        from hbench.cli import _engine  # here, not at the top: the CLI imports this module
-
-        engine = _engine()
+    """Every check of `cfg` (as loaded from the config file in `base`). `engine` is the `harness_bench` module, used
+    only for the `network` checks (found like the CLI finds it when not given). An invalid config is one failed
+    `config` check: nothing else can be judged then."""
     try:
-        expanded = engine.expand_suites(cfg, base)
-        engine.validate_config(expanded)
-    except SystemExit as e:  # the engine reports a config error by exiting with the message
-        return [Check("config", False, str(e.code))]
+        expanded = configuration.expand_suites(cfg, base)
+        configuration.validate_and_warn(expanded)
+    except ConfigError as e:
+        return [Check("config", False, str(e))]
     except (KeyError, SuiteError) as e:
         return [Check("config", False, f"missing or invalid setting: {e}")]
-    sandbox: Sandbox = engine.make_sandbox(expanded)
-    env = engine.base_env(expanded)
-    checks = [Check("config", True, "valid"), _env_check(expanded, engine)]
-    checks += _sandbox_checks(sandbox, expanded, engine, env)
+    sandbox = configuration.make_sandbox(expanded)
+    env = base_env(expanded)
+    checks = [Check("config", True, "valid"), _env_check(expanded)]
+    checks += _sandbox_checks(sandbox, env)
     image_ready = all(c.ok for c in checks if c.name == "sandbox")
-    checks += _harness_checks(expanded, sandbox, image_ready, engine, env)
-    urls = _url_checks(expanded, engine)
+    checks += _harness_checks(expanded, sandbox, image_ready, env)
+    urls = _url_checks(expanded)
     checks += urls
     if network and urls[0].ok and not urls[0].warning and expanded.get("litellm"):
+        if engine is None:
+            from hbench.cli import _engine  # here, not at the top: the CLI imports this module
+
+            engine = _engine()
         checks += _network_checks(expanded["litellm"], engine)
     return checks
 
@@ -6235,18 +5997,18 @@ def run_checks(cfg: Mapping[str, Any], base: Path, network: bool, engine: Module
 # ---------------------------------------------------------------- environment
 
 
-def _referenced_variables(cfg: Mapping[str, Any], engine: ModuleType) -> list[str]:
+def _referenced_variables(cfg: Mapping[str, Any]) -> list[str]:
     """Every variable a `${VAR}` of the config reads: harness env, `litellm` and `judge`."""
     values = [v for harness in cfg["harnesses"].values() for v in harness.get("env", {}).values()]
     for section in ("litellm", "judge"):
         values += [v for v in (cfg.get(section) or {}).values() if isinstance(v, str)]
-    return sorted({name for value in values for name in engine.env_var_names(value)})
+    return sorted({name for value in values for name in env_var_names(value)})
 
 
-def _env_check(cfg: Mapping[str, Any], engine: ModuleType) -> Check:
+def _env_check(cfg: Mapping[str, Any]) -> Check:
     """A `${VAR}` that is not set is a failure (it would expand to nothing); an `env_passthrough` name that is not
     set is only passed on when it is, so it is a warning."""
-    names = _referenced_variables(cfg, engine)
+    names = _referenced_variables(cfg)
     missing = [name for name in names if not os.environ.get(name)]
     unset_passthrough = [name for name in cfg.get("env_passthrough", []) if name not in os.environ]
     if missing:
@@ -6260,8 +6022,8 @@ def _env_check(cfg: Mapping[str, Any], engine: ModuleType) -> Check:
 # ---------------------------------------------------------------- sandbox
 
 
-def _run(engine: ModuleType, argv: list[str], env: Mapping[str, str], cwd: Path | None = None) -> tuple[int, str, str]:
-    """`(returncode, stdout, stderr)` of a helper command through the engine's `run_proc`; 127 when it is missing."""
+def _run(argv: list[str], env: Mapping[str, str], cwd: Path | None = None) -> tuple[int, str, str]:
+    """`(returncode, stdout, stderr)` of a helper command through `run_proc`; 127 when it is missing."""
     try:
         rc, _, out, err = execution.run_proc(argv, cwd, env, PROBE_TIMEOUT_S)
     except OSError as e:
@@ -6273,17 +6035,15 @@ def _first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
-def _sandbox_checks(
-    sandbox: Sandbox, cfg: Mapping[str, Any], engine: ModuleType, env: Mapping[str, str]
-) -> list[Check]:
+def _sandbox_checks(sandbox: Sandbox, env: Mapping[str, str]) -> list[Check]:
     if not isinstance(sandbox, DockerSandbox):
         note = "" if sandbox.isolated else ": no isolation, a run needs --allow-unsandboxed"
         return [Check("sandbox", True, sandbox.describe() + note)]
-    return [_image_check(sandbox, engine, env), _network_check(sandbox, engine, env)]
+    return [_image_check(sandbox, env), _network_check(sandbox, env)]
 
 
-def _image_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, str]) -> Check:
-    rc, out, err = _run(engine, ["docker", "image", "inspect", sandbox.image], env)
+def _image_check(sandbox: DockerSandbox, env: Mapping[str, str]) -> Check:
+    rc, out, err = _run(["docker", "image", "inspect", sandbox.image], env)
     if rc:
         reason = _first_line(err) or f"exit {rc}"
         return Check(
@@ -6301,11 +6061,11 @@ def _image_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, s
     return Check("sandbox", True, f"{sandbox.describe()}, image present")
 
 
-def _network_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, str]) -> Check:
+def _network_check(sandbox: DockerSandbox, env: Mapping[str, str]) -> Check:
     if sandbox.network == "none":
         return Check("network", True, "none: no network inside the container")
     create = f"docker network create --internal {sandbox.network}"
-    rc, out, err = _run(engine, ["docker", "network", "inspect", sandbox.network], env)
+    rc, out, err = _run(["docker", "network", "inspect", sandbox.network], env)
     if rc:
         return Check("network", False, f"docker has no network {sandbox.network!r} ({_first_line(err)}): {create}")
     try:
@@ -6326,9 +6086,7 @@ def _network_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str,
 # ---------------------------------------------------------------- harness CLIs
 
 
-def _harness_checks(
-    cfg: Mapping[str, Any], sandbox: Sandbox, image_ready: bool, engine: ModuleType, env: Mapping[str, str]
-) -> list[Check]:
+def _harness_checks(cfg: Mapping[str, Any], sandbox: Sandbox, image_ready: bool, env: Mapping[str, str]) -> list[Check]:
     """One check per harness of the matrix: its CLI is where the sandbox runs it."""
     names = list(dict.fromkeys(pair["harness"] for pair in cfg["matrix"]))
     checks = []
@@ -6338,7 +6096,7 @@ def _harness_checks(
         if cli is None:
             checks.append(Check(f"harness {name}", True, "no command to look up"))
         elif isinstance(sandbox, DockerSandbox):
-            checks.append(_probe_in_container(name, cli, sandbox, image_ready, engine, env))
+            checks.append(_probe_in_container(name, cli, sandbox, image_ready, env))
         else:
             checks.append(_look_up_on_path(name, cli, sandbox))
     return checks
@@ -6359,7 +6117,7 @@ def _look_up_on_path(name: str, cli: str, sandbox: Sandbox) -> Check:
 
 
 def _probe_in_container(
-    name: str, cli: str, sandbox: DockerSandbox, image_ready: bool, engine: ModuleType, env: Mapping[str, str]
+    name: str, cli: str, sandbox: DockerSandbox, image_ready: bool, env: Mapping[str, str]
 ) -> Check:
     """`<cli> --version` in the sandbox, with the limits and the no-network default of an agent."""
     check = f"harness {name}"
@@ -6370,7 +6128,7 @@ def _probe_in_container(
         execution.write_env_file({}, env_file)
         session = sandbox.create(workdir, f"doctor-{secrets.token_hex(4)}")  # a name of its own per invocation
         try:
-            rc, out, err = _run(engine, session.argv([cli, "--version"], env_file), env, workdir)
+            rc, out, err = _run(session.argv([cli, "--version"], env_file), env, workdir)
         finally:
             session.destroy()
     if rc:
@@ -6381,7 +6139,7 @@ def _probe_in_container(
 # ---------------------------------------------------------------- URLs and the gateway
 
 
-def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
+def _url_checks(cfg: Mapping[str, Any]) -> list[Check]:
     """The LiteLLM and judge URLs follow the https rule (http only for localhost)."""
     urls = {
         f"{section}.base_url": str(cfg[section]["base_url"])
@@ -6392,14 +6150,14 @@ def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
         return [Check("urls", True, "no litellm or judge section")]
     problems, unset = [], []
     for setting, raw in urls.items():
-        missing = sorted(n for n in engine.env_var_names(raw) if not os.environ.get(n))
+        missing = sorted(n for n in env_var_names(raw) if not os.environ.get(n))
         if missing:
             unset += missing
             continue
         try:
-            engine.check_litellm_url(engine.expand_env(raw), setting)
-        except SystemExit as e:
-            problems.append(str(e.code))
+            check_litellm_url(expand_env(raw), setting)
+        except ConfigError as e:
+            problems.append(str(e))
     if problems:
         return [Check("urls", False, "; ".join(problems))]
     if unset:
@@ -6409,7 +6167,7 @@ def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
 
 def _network_checks(litellm: Mapping[str, Any], engine: ModuleType) -> list[Check]:
     """One `GET` of the health endpoint and one of a single page of spend logs, both to the configured gateway."""
-    url, key = engine.expand_env(litellm["base_url"]), engine.expand_env(litellm.get("api_key", ""))
+    url, key = expand_env(litellm["base_url"]), expand_env(litellm.get("api_key", ""))
     now = datetime.now(UTC)
     fmt = "%Y-%m-%d %H:%M:%S"
     spend = {"start_date": (now - timedelta(hours=1)).strftime(fmt), "end_date": now.strftime(fmt)}
@@ -8077,6 +7835,350 @@ def redact(text: str, secrets: Iterable[str]) -> str:
     return text
 ```
 
+`hbench/errors.py`:
+
+```python
+"""The typed error of a bad config. Library code raises it; the engine turns it into the exit the CLI shows."""
+
+import contextlib
+import sys
+from collections.abc import Iterator
+
+
+class ConfigError(Exception):
+    """A setting is missing or invalid. The message is the one the CLI prints."""
+
+
+@contextlib.contextmanager
+def exit_on_config_error() -> Iterator[None]:
+    """Exit with the message of a `ConfigError`: how a command reports it."""
+    try:
+        yield
+    except ConfigError as e:
+        sys.exit(str(e))
+```
+
+`hbench/env.py`:
+
+```python
+"""Environment references of a config (`${VAR}`) and the environment that commands get."""
+
+import os
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from hbench.errors import ConfigError
+from hbench.sinks import sink_secret_vars
+
+
+def expand_env(value: str) -> str:
+    return re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m.group(1), ""), value)
+
+
+# Environment the agent and the setup/test commands get. Everything else (cloud
+# credentials, tokens, SSH agent, the LiteLLM spend key) stays out unless a harness
+# names it explicitly in its "env" block.
+BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR")
+
+
+def env_var_names(value: str | None) -> set[str]:
+    return set(re.findall(r"\$\{(\w+)\}", value or ""))
+
+
+def base_env(cfg: Mapping[str, Any]) -> dict[str, str]:
+    env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
+    for k in cfg.get("env_passthrough", []):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    for k in spend_key_vars(cfg):
+        env.pop(k, None)
+    return env
+
+
+def spend_key_vars(cfg: Mapping[str, Any]) -> set[str]:
+    """The environment variables that hold a gateway key (LiteLLM spend key, judge key, the header values of the sinks):
+    never given to an agent, always redacted."""
+    judge = cfg.get("judge")
+    judge_key = judge.get("api_key") if isinstance(judge, Mapping) else None
+    return (
+        env_var_names((cfg.get("litellm") or {}).get("api_key"))
+        | env_var_names(judge_key if isinstance(judge_key, str) else None)
+        | sink_secret_vars(cfg)
+    )
+
+
+def require_env_ref(value: object, name: str) -> None:
+    """Raises `ConfigError` unless `value` is exactly one `${VAR}` reference. A key written into the config is not
+    in the environment, so the redaction of logs and the filter of the agent's environment would never know it."""
+    if not isinstance(value, str) or not re.fullmatch(r"\$\{\w+\}", value):
+        raise ConfigError(
+            f"{name} must name an environment variable, written exactly ${{VAR}}; "
+            "a key written in the config is never redacted"
+        )
+```
+
+`hbench/config.py`:
+
+```python
+"""The config of a benchmark: suites expanded into tasks, validation, the sandbox and sinks it names, and the hash
+that ties a run to it. A config stays a validated `Mapping`, so the hash covers it as written."""
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from hbench import execution, report, textsafe
+from hbench.core.ids import sha256_json
+from hbench.env import base_env, env_var_names, expand_env, require_env_ref, spend_key_vars
+from hbench.errors import ConfigError
+from hbench.graders import grade_plan
+from hbench.net import check_litellm_url
+from hbench.runners import runner_for
+from hbench.sandboxes import Sandbox, sandbox_for
+from hbench.sinks import sinks_for
+from hbench.sinks.base import Sink
+from hbench.suites import SUITE_ONLY_KEYS, SUITE_PATH_KEYS, Suite, SuiteError, load_suite, suite_tasks
+
+
+def check_cost_source(name: str) -> None:
+    if name not in report.COST_SOURCES:
+        raise ConfigError(f"invalid cost_source {name!r}: use one of {', '.join(report.COST_SOURCES)}")
+
+
+def report_options(cfg: Mapping[str, Any]) -> tuple[float, float]:
+    """`(recommend_within_pp, target_ci_width)` from the config, validated; raises `ConfigError` naming the key."""
+    pp = cfg.get("recommend_within_pp", 5)
+    width = cfg.get("target_ci_width", 0.2)
+    if isinstance(pp, bool) or not isinstance(pp, int | float) or not 0 <= pp <= 100:
+        raise ConfigError(f"invalid recommend_within_pp {pp!r}: use a number from 0 to 100")
+    if isinstance(width, bool) or not isinstance(width, int | float) or not 0 < width <= 1:
+        raise ConfigError(f"invalid target_ci_width {width!r}: use a number above 0 and up to 1")
+    return pp, width
+
+
+def load_config_suites(cfg: Mapping[str, Any], base: Path) -> list[Suite]:
+    """The suites listed in the config's `suites` key (directories relative to the config).
+    Raises `SuiteError` naming the entry and the problem."""
+    entries = cfg.get("suites", [])
+    if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
+        raise SuiteError("suites must be a list of suite directories")
+    loaded = []
+    for entry in entries:
+        try:
+            loaded.append(load_suite(base / entry))
+        except SuiteError as e:
+            raise SuiteError(f"suite {entry}: {e}") from e
+    return loaded
+
+
+def check_config_tasks(cfg: Mapping[str, Any]) -> None:
+    """Raises `ConfigError` when a config task carries a key only a suite task has: the engine reads `suite` to tell
+    suite tasks (someone else's data, with a narrower git policy) from the user's own.
+    A config task must not set it."""
+    for task in cfg.get("tasks", []):
+        reserved = sorted(SUITE_ONLY_KEYS & task.keys())
+        if reserved:
+            raise ConfigError(
+                f"task {task.get('id')!r}: key(s) {', '.join(reserved)} are reserved for suite tasks; remove them"
+            )
+
+
+def expand_suites(cfg: Mapping[str, Any], base: Path) -> Mapping[str, Any]:
+    """`cfg` with the tasks of its suites appended to `tasks`. A config without `suites` is returned as it is.
+    A task id used twice (two suites of one name, or a config task with the id of a suite task) exits naming both."""
+    check_config_tasks(cfg)
+    try:
+        suites = load_config_suites(cfg, base)
+    except SuiteError as e:
+        raise ConfigError(str(e)) from None
+    if not suites:
+        return cfg
+    tasks = list(cfg.get("tasks", []))
+    origin = {task["id"]: "config tasks" for task in tasks}
+    for suite in suites:
+        for task in suite_tasks(suite):
+            if task["id"] in origin:
+                raise ConfigError(
+                    f"duplicate task id {task['id']!r}: defined in {origin[task['id']]} and in suite {suite.path}"
+                )
+            origin[task["id"]] = f"suite {suite.path}"
+            tasks.append(task)
+    return {**cfg, "tasks": tasks}
+
+
+def valid_task_id(task: Mapping[str, Any]) -> bool:
+    """A config task id is one safe name. A suite task id is `<suite>/<task>`, each part a safe name."""
+    task_id = str(task["id"])
+    parts = task_id.split("/") if "suite" in task else [task_id]
+    if "suite" in task and (len(parts) != 2 or not all(parts)):
+        return False
+    return not any(textsafe.SAFE_NAME.search(part) or part.startswith(".") for part in parts)
+
+
+JUDGE_KEYS = frozenset({"base_url", "api_key", "model", "timeout", "max_artifact_bytes", "calibration", "redactor"})
+
+
+JUDGE_TIMEOUT = 120
+
+
+JUDGE_MAX_ARTIFACT_BYTES = 200_000
+
+
+def uses_judge(cfg: Mapping[str, Any]) -> bool:
+    """Whether a task of `cfg` has an `llm_rubric` grader, the only reason the engine ever calls the judge."""
+    return any(
+        isinstance(grader, Mapping) and grader.get("type") == "llm_rubric"
+        for task in cfg.get("tasks", [])
+        for grader in (task.get("graders") if isinstance(task.get("graders"), list) else [])
+    )
+
+
+def _judge_text(section: Mapping[str, Any], key: str) -> str:
+    """The required string `judge.<key>` with its `${VAR}` references expanded, which must not be empty."""
+    value = section.get(key)
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"judge.{key} must be a non-empty string")
+    expanded = expand_env(value)
+    if not expanded:
+        names = ", ".join(sorted(env_var_names(value))) or "the value"
+        raise ConfigError(f"judge.{key} is empty: set the environment variable {names}")
+    return expanded
+
+
+def validate_judge(cfg: Mapping[str, Any]) -> None:
+    """`check_judge_section`, but only for a config with an `llm_rubric` task: without one the engine never reads
+    the section."""
+    if uses_judge(cfg):
+        check_judge_section(cfg)
+
+
+def check_judge_section(cfg: Mapping[str, Any]) -> None:
+    """Raises `ConfigError` unless the `judge` section of `cfg` is complete and its URL passes the rule
+    of `check_litellm_url`."""
+    section = cfg.get("judge")
+    if not isinstance(section, Mapping):
+        raise ConfigError(
+            "the config needs a 'judge' object with base_url, api_key and model (llm_rubric and judge calibrate use it)"
+        )
+    unknown = sorted(set(section) - JUDGE_KEYS)
+    if unknown:
+        raise ConfigError(f"judge: unknown key(s) {', '.join(unknown)}")
+    check_litellm_url(_judge_text(section, "base_url"), "judge.base_url")
+    require_env_ref(section.get("api_key"), "judge.api_key")
+    _judge_text(section, "api_key")
+    if not isinstance(section.get("model"), str) or not section["model"]:
+        raise ConfigError("judge.model must be a non-empty string")
+    timeout = section.get("timeout", JUDGE_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
+        raise ConfigError(f"judge.timeout must be a number of seconds above 0, got {timeout!r}")
+    limit = section.get("max_artifact_bytes", JUDGE_MAX_ARTIFACT_BYTES)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ConfigError(f"judge.max_artifact_bytes must be a whole number above 0, got {limit!r}")
+    for key in ("calibration", "redactor"):
+        if key in section and (not isinstance(section[key], str) or not section[key]):
+            raise ConfigError(f"judge.{key} must be a non-empty string")
+
+
+def validate_config(cfg: Mapping[str, Any]) -> list[str]:
+    """Raises `ConfigError` for the first problem of an expanded config. Returns the warning lines to print."""
+    warnings: list[str] = []
+    check_cost_source(cfg.get("cost_source", "auto"))
+    if cfg.get("litellm"):
+        require_env_ref(cfg["litellm"].get("api_key"), "litellm.api_key")
+    report_options(cfg)
+    file_names: dict[str, str] = {}
+    for task in cfg["tasks"]:
+        if not valid_task_id(task):
+            raise ConfigError(f"invalid task id {task['id']!r}: use only letters, digits, _ . - (no leading dot)")
+        if file_names.setdefault(textsafe.safe(task["id"]), task["id"]) != task["id"]:
+            other = file_names[textsafe.safe(task["id"])]
+            raise ConfigError(f"task ids {other!r} and {task['id']!r} would share the same file names")
+        for field in ("repo", "ref"):
+            if str(task.get(field, "")).startswith("-"):
+                raise ConfigError(f"task {task['id']}: {field} must not start with '-'")
+        for p in task.get("protected_paths", []):
+            if Path(p).is_absolute() or ".." in Path(p).parts:
+                raise ConfigError(f"task {task['id']}: protected path {p!r} must be relative, without '..'")
+        try:
+            grade_plan(task)
+        except ValueError as e:
+            raise ConfigError(f"task {task['id']}: {e}") from None
+        if (
+            task.get("hidden_tests")
+            and "graders" in task
+            and not any(g.get("type") == "hidden_tests" for g in task["graders"])
+        ):
+            warnings.append(
+                f"warning: task {task['id']} sets 'hidden_tests' but its graders have no hidden_tests grader: ignored"
+            )
+    for name, harness in cfg["harnesses"].items():
+        if textsafe.SAFE_NAME.search(name):
+            raise ConfigError(f"invalid harness name {name!r}")
+        try:
+            runner_for(harness)
+        except ValueError as e:
+            raise ConfigError(f"harness {name}: {e}") from None
+    validate_judge(cfg)
+    make_sandbox(cfg)  # raises `ConfigError` for a bad `sandbox` section (a tag instead of a digest, bad limits)
+    make_sinks(cfg, Path())  # likewise for `sinks`; building a sink does no I/O, so the base only matters to `run`
+    leaked = spend_key_vars(cfg) & (
+        set(cfg.get("env_passthrough", []))
+        | {v for h in cfg["harnesses"].values() for val in h.get("env", {}).values() for v in env_var_names(val)}
+    )
+    if leaked:
+        raise ConfigError(f"LiteLLM spend key {sorted(leaked)} must not be passed to agents")
+    return warnings
+
+
+def validate_and_warn(cfg: Mapping[str, Any]) -> None:
+    """`validate_config`, printing its warnings."""
+    for warning in validate_config(cfg):
+        print(warning)
+
+
+def make_sandbox(cfg: Mapping[str, Any]) -> Sandbox:
+    """The sandbox of the config (ADR 0010); raises `ConfigError` when its section is invalid. Its helper commands
+    (`docker rm`) go through `run_proc` with the env allowlist, like every other command."""
+    try:
+        return sandbox_for(cfg, execution.run_proc, base_env(cfg))
+    except ValueError as e:  # SandboxError and PluginError
+        raise ConfigError(f"sandbox: {e}") from None
+
+
+def make_sinks(cfg: Mapping[str, Any], base: Path) -> list[Sink]:
+    """The sinks of the config (ADR 0011); raises `ConfigError` when a `sinks` entry is invalid."""
+    try:
+        return sinks_for(cfg, base)
+    except ValueError as e:  # SinkError and PluginError
+        raise ConfigError(f"sinks: {e}") from None
+
+
+def config_hash(cfg: Mapping[str, Any]) -> str:
+    """The hash of the config as written (`${VAR}` references, not values; suite tasks left out)."""
+    return sha256_json({**cfg, "tasks": [t for t in cfg["tasks"] if "suite" not in t]})
+
+
+def stable_task(task: Mapping[str, Any]) -> dict[str, Any]:
+    """`task` as it enters the hash of a run. A suite task's directories are relative to its suite directory, so the
+    hash does not depend on the checkout path. A git URL stays as it is."""
+    if "suite" not in task:
+        return dict(task)
+    root = Path(task["suite_dir"])
+    stable = {k: v for k, v in task.items() if k != "suite_dir"}
+    for key in SUITE_PATH_KEYS:
+        if key in stable and Path(stable[key]).is_relative_to(root):
+            stable[key] = Path(stable[key]).relative_to(root).as_posix()
+    return stable
+
+
+def suite_version_of(tasks: Sequence[Mapping[str, Any]]) -> str:
+    """What `RunInfo.suite_version` records: the hash of the tasks, led by `name@version,...` when suites ran."""
+    labels = list(dict.fromkeys(t["suite_label"] for t in tasks if "suite" in t))
+    digest = sha256_json([stable_task(t) for t in tasks])[:12]
+    return f"{','.join(labels)}+{digest}" if labels else digest
+```
+
 `hbench/execution.py`:
 
 ```python
@@ -8905,6 +9007,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from hbench import config as configuration
+from hbench import errors
 from hbench.core.models import RunInfo, TrialResult, TrialSpec
 from hbench.profiles import apply_litellm_profile
 from hbench.results import ResumeError, RunWriter, read_run, trial_lock
@@ -8960,10 +9064,11 @@ def _exits_as(error: type[ApiError]) -> Iterator[None]:
 
 def config_from(raw: Mapping[str, Any], base: Path) -> Config:
     """The `Config` of an already parsed config file living in `base`."""
-    engine = _engine()
-    with _exits_as(ConfigError):
-        expanded: Mapping[str, Any] = engine.expand_suites(raw, base)
-        engine.validate_config(expanded)
+    try:
+        expanded = configuration.expand_suites(raw, base)
+        configuration.validate_and_warn(expanded)
+    except errors.ConfigError as e:
+        raise ConfigError(str(e)) from None
     return Config(cfg=expanded, base=base)
 
 
@@ -8990,8 +9095,7 @@ def _reps(config: Config, reps: int | None) -> int:
 
 
 def _config_hash(config: Config) -> str:
-    result: str = _engine().config_hash(config.cfg)
-    return result
+    return configuration.config_hash(config.cfg)
 
 
 def start_run(config: Config, *, only: Sequence[str] | None = None, reps: int | None = None) -> RunInfo:
@@ -9174,10 +9278,13 @@ from types import ModuleType
 from typing import Any
 
 from hbench import api, decide
+from hbench import config as configuration
 from hbench.calibration import calibrate, calibration_status, read_labels, write_calibration
 from hbench.core.models import RunInfo, TrialResult
 from hbench.core.schema import schema_document
 from hbench.doctor import run_checks
+from hbench.env import spend_key_vars
+from hbench.errors import ConfigError, exit_on_config_error
 from hbench.importers import ImportRequest, run_import
 from hbench.judge import JudgeError
 from hbench.profiles import apply_litellm_profile
@@ -9471,12 +9578,13 @@ def _suite_validate(dirs: list[Path], cfg: dict[str, Any], base: Path, run: bool
     for path in dirs:
         try:
             suite = load_suite(path)
-            engine.validate_config({**cfg, "harnesses": cfg.get("harnesses", {}), "tasks": suite_tasks(suite)})
+            checked = {**cfg, "harnesses": cfg.get("harnesses", {}), "tasks": suite_tasks(suite)}
+            configuration.validate_and_warn(checked)
         except SuiteError as e:
             print(f"FAIL  {e}")
             ok = False
-        except SystemExit as e:  # `validate_config` exits with a message
-            print(f"FAIL  {path}: {e.code}")
+        except ConfigError as e:
+            print(f"FAIL  {path}: {e}")
             ok = False
         else:
             count = len(suite.tasks)
@@ -9576,7 +9684,6 @@ def _doctor(args: argparse.Namespace) -> None:
 
 def _export(args: argparse.Namespace) -> None:
     """`export`: send `run.json` and `trials.jsonl` of a finished or interrupted run to the sinks of the config."""
-    engine = _engine()
     cfg_path = Path(args.config).resolve()
     try:
         cfg: dict[str, Any] = json.loads(cfg_path.read_text())
@@ -9590,10 +9697,11 @@ def _export(args: argparse.Namespace) -> None:
     if run_dir.name != info.run_id:
         sys.exit(f"export: {run_dir} is not the directory of run {info.run_id}")
     # The trace file of the otlp sink lives in the run directory, wherever the config says output goes.
-    sinks = engine.make_sinks(dict(cfg, output_dir=str(run_dir.parent)), cfg_path.parent)
+    with exit_on_config_error():
+        sinks = configuration.make_sinks(dict(cfg, output_dir=str(run_dir.parent)), cfg_path.parent)
     if not sinks:
         sys.exit("export: the config has no sinks")
-    secrets = [os.environ.get(v, "") for v in engine.spend_key_vars(cfg)]
+    secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
     feed = SinkFeed(sinks, lambda message: print(redact(message, secrets), file=sys.stderr))
     feed.open(info)
     for trial in trials:
@@ -10828,7 +10936,8 @@ sys.path.insert(0, str(ROOT))
 import fake_collector  # noqa: E402
 import fake_litellm  # noqa: E402
 import fixtures  # noqa: E402
-import harness_bench as hb  # noqa: E402
+from hbench import net as hbnet  # noqa: E402
+from hbench.errors import ConfigError  # noqa: E402
 from hbench.sinks import otlp as hb_otlp  # noqa: E402
 
 PY = fixtures.PY
@@ -11492,9 +11601,9 @@ def main() -> None:
             ("http://litellm.example.com", False),
         ):
             try:
-                hb.check_litellm_url(url)
+                hbnet.check_litellm_url(url)
                 passed = True
-            except SystemExit:
+            except ConfigError:
                 passed = False
             check(passed == ok, f"url policy: {url} {'allowed' if ok else 'blocked'}")
         print("\nPASS")
@@ -12229,6 +12338,7 @@ from typing import Any
 
 import fixtures  # noqa: F401  (puts the repo root on sys.path)
 import harness_bench as hb
+from hbench import env as hbenv
 from hbench.runners import Usage
 
 
@@ -12264,7 +12374,7 @@ class JsonLinesTests(unittest.TestCase):
 
 class ExpandEnvTests(unittest.TestCase):
     def test_unset_variable_expands_to_empty_string(self) -> None:
-        self.assertEqual(hb.expand_env("a-${HB_SURELY_UNSET_VAR}-b"), "a--b")
+        self.assertEqual(hbenv.expand_env("a-${HB_SURELY_UNSET_VAR}-b"), "a--b")
 
 
 class ClaudeParserTests(unittest.TestCase):
@@ -12532,9 +12642,13 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench.errors import ConfigError
 from hbench import workspace
 from hbench import execution
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import env as hbenv
+from hbench import net as hbnet
 from hbench import textsafe
 from hbench.graders import Change
 from hbench.graders.diff_constraints import DiffConstraintsGrader
@@ -12555,12 +12669,12 @@ def base_config(**overrides: Any) -> dict[str, Any]:
 
 class ValidateConfigTests(unittest.TestCase):
     def assert_rejected(self, cfg: dict[str, Any], fragment: str) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.validate_config(cfg)
-        self.assertIn(fragment, str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(cfg)
+        self.assertIn(fragment, str(cm.exception))
 
     def test_valid_config_passes(self) -> None:
-        hb.validate_config(base_config())
+        hbconfig.validate_config(base_config())
 
     def test_task_id_with_separator_is_rejected(self) -> None:
         cfg = base_config(tasks=[dict(fixtures.fizzbuzz_task(), id="a/b")])
@@ -12568,7 +12682,7 @@ class ValidateConfigTests(unittest.TestCase):
 
     def test_a_suite_task_id_is_the_suite_name_and_the_task_id(self) -> None:
         cfg = base_config(tasks=[dict(fixtures.fizzbuzz_task(), id="demo/fizz", suite="demo")])
-        hb.validate_config(cfg)
+        hbconfig.validate_config(cfg)
 
     def test_a_suite_task_id_with_a_bad_shape_is_rejected(self) -> None:
         for task_id in ("demo", "demo/a/b", "demo/", "/fizz", ".x/fizz", "demo/.fizz", "demo/a b"):
@@ -12599,17 +12713,14 @@ class ValidateConfigTests(unittest.TestCase):
     def test_hidden_tests_without_a_hidden_tests_grader_warns(self) -> None:
         cfg = base_config()
         cfg["tasks"][0]["graders"] = [{"type": "command", "command": "true"}]
-        with fixtures.quiet() as out:
-            hb.validate_config(cfg)
-        self.assertIn("task fizzbuzz sets 'hidden_tests'", out.getvalue())
+        warnings = hbconfig.validate_config(cfg)
+        self.assertIn("task fizzbuzz sets 'hidden_tests'", "".join(warnings))
 
     def test_hidden_tests_with_the_grader_or_the_default_graders_does_not_warn(self) -> None:
         cfg = base_config()
-        with fixtures.quiet() as out:
-            hb.validate_config(cfg)
-            cfg["tasks"][0]["graders"] = [{"type": "hidden_tests"}, {"type": "command", "command": "true"}]
-            hb.validate_config(cfg)
-        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(hbconfig.validate_config(cfg), [])
+        cfg["tasks"][0]["graders"] = [{"type": "hidden_tests"}, {"type": "command", "command": "true"}]
+        self.assertEqual(hbconfig.validate_config(cfg), [])
 
     def test_harness_name_with_space_is_rejected(self) -> None:
         cfg = base_config()
@@ -12622,8 +12733,8 @@ class ValidateConfigTests(unittest.TestCase):
     def test_report_knobs_in_range_are_accepted(self) -> None:
         for key, value in (("recommend_within_pp", 0), ("recommend_within_pp", 100), ("target_ci_width", 0.5)):
             with self.subTest(key=key, value=value):
-                hb.validate_config(base_config(**{key: value}))
-        hb.validate_config(base_config(target_ci_width=1))
+                hbconfig.validate_config(base_config(**{key: value}))
+        hbconfig.validate_config(base_config(target_ci_width=1))
 
     def test_report_knobs_out_of_range_or_not_numbers_are_rejected(self) -> None:
         bad = (
@@ -12668,7 +12779,7 @@ class BaseEnvTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.update(HB_PASS="1", HB_SECRET="2", SPEND="3")
-        env = hb.base_env({"env_passthrough": ["HB_PASS", "HB_MISSING"], "litellm": {"api_key": "${SPEND}"}})
+        env = hbenv.base_env({"env_passthrough": ["HB_PASS", "HB_MISSING"], "litellm": {"api_key": "${SPEND}"}})
         self.assertEqual(("HB_PASS" in env, "HB_SECRET" in env, "SPEND" in env), (True, False, False))
 
     def test_spend_key_is_removed_even_when_allowlisted(self) -> None:
@@ -12676,7 +12787,7 @@ class BaseEnvTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ["TZ"] = "UTC"
-        env = hb.base_env({"litellm": {"api_key": "${TZ}"}})
+        env = hbenv.base_env({"litellm": {"api_key": "${TZ}"}})
         self.assertNotIn("TZ", env)
 
 
@@ -13433,11 +13544,11 @@ class ProtectedPathTests(unittest.TestCase):
 class CheckLitellmUrlTests(unittest.TestCase):
     def test_https_and_localhost_http_are_allowed(self) -> None:
         for url in ("https://litellm.example.com", "http://localhost:4000", "http://127.0.0.1:1"):
-            hb.check_litellm_url(url)
+            hbnet.check_litellm_url(url)
 
     def test_plain_http_to_a_remote_host_is_rejected(self) -> None:
-        with self.assertRaises(SystemExit):
-            hb.check_litellm_url("http://litellm.example.com")
+        with self.assertRaises(ConfigError):
+            hbnet.check_litellm_url("http://litellm.example.com")
 
 
 if __name__ == "__main__":
@@ -13458,9 +13569,11 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench.errors import ConfigError
 from hbench import grading
 from hbench import execution
 import harness_bench as hb
+from hbench import config as hbconfig
 from hbench import workspace
 from hbench.core.models import INFRA_REASONS, TerminationReason
 from hbench.judge import JudgeError
@@ -13926,7 +14039,8 @@ class SuiteVersionTests(unittest.TestCase):
 
     def test_the_hash_does_not_depend_on_where_the_suite_is_checked_out(self) -> None:
         self.assertEqual(
-            hb.suite_version_of([self.suite_task("/one/s")]), hb.suite_version_of([self.suite_task("/other/place/s")])
+            hbconfig.suite_version_of([self.suite_task("/one/s")]),
+            hbconfig.suite_version_of([self.suite_task("/other/place/s")]),
         )
 
     def test_the_hash_follows_which_directories_the_task_uses(self) -> None:
@@ -13934,12 +14048,12 @@ class SuiteVersionTests(unittest.TestCase):
         for key in ("repo", "hidden_tests", "solution"):
             with self.subTest(key=key):
                 b = self.suite_task("/one/s", **{key: f"/one/s/other/{key}"})
-                self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+                self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
     def test_a_git_url_repo_stays_in_the_hash(self) -> None:
         a = self.suite_task("/one/s", repo="https://example.com/x.git")
         b = self.suite_task("/one/s", repo="https://example.com/y.git")
-        self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+        self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
 
 class ConfigTaskKeyTests(RunTestCase):
@@ -13954,8 +14068,8 @@ class ConfigTaskKeyTests(RunTestCase):
 
     def test_the_check_runs_without_a_suites_key_too(self) -> None:
         self.cfg["tasks"] = [dict(fixtures.fizzbuzz_task(), suite="x")]
-        with self.assertRaises(SystemExit):
-            hb.expand_suites(self.cfg, self.base)
+        with self.assertRaises(ConfigError):
+            hbconfig.expand_suites(self.cfg, self.base)
 
 
 class AggregateTests(unittest.TestCase):
@@ -14188,6 +14302,8 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench.errors import ConfigError
+from hbench import config as hbconfig
 import harness_bench_litellm as hbl
 
 KEY = "k-test"
@@ -14322,9 +14438,9 @@ class ReconcileTests(ServerTestCase):
             with self.assertRaises(SystemExit, msg=repr(key)) as cm:
                 hb.cmd_reconcile(mock.Mock(), self.cfg, self.base)
             self.assertIn("litellm.api_key must name an environment variable", str(cm.exception.code))
-            with self.assertRaises(SystemExit, msg=repr(key)) as cm:
-                hb.validate_config(dict(fixtures.fake_config({}), litellm=self.cfg["litellm"]))
-            self.assertIn("litellm.api_key must name an environment variable", str(cm.exception.code))
+            with self.assertRaises(ConfigError, msg=repr(key)) as refused:
+                hbconfig.validate_config(dict(fixtures.fake_config({}), litellm=self.cfg["litellm"]))
+            self.assertIn("litellm.api_key must name an environment variable", str(refused.exception))
 
     def test_empty_key_exits(self) -> None:
         self.cfg["litellm"]["api_key"] = "${HB_SURELY_UNSET_VAR}"
@@ -17718,6 +17834,95 @@ if __name__ == "__main__":
     unittest.main()
 ```
 
+`tests/test_config.py`:
+
+```python
+"""The config module: typed errors, env helpers and the hash of a run (`hbench/config.py`)."""
+
+import json
+import unittest
+import unittest.mock
+from pathlib import Path
+
+import fixtures
+from hbench import config, env, errors, net
+
+ROOT = Path(__file__).resolve().parent.parent
+# Hashes recorded before the module existed: a change here breaks `--resume` and `run-trial` of older runs.
+SUITE_TASKS = "regression@1.0.0,examples-capability@1.0.0+dd35b0f231b6"
+PINNED = {
+    "config.example.json": "aa8b550ae43c720f3ae0ea2e886d942642b5b4f6bde9425306b4609cd4c65aeb",
+    "config.litellm.example.json": "cb5feb2c737ef3c04283849772a41930b5311cf8f19e44490ba1a9fe05ae6b00",
+}
+
+
+def minimal(**extra: object) -> dict[str, object]:
+    return {"tasks": [], "harnesses": {}, **extra}
+
+
+class HashTest(unittest.TestCase):
+    def test_hashes_of_the_example_configs_do_not_change(self) -> None:
+        for name, digest in PINNED.items():
+            with self.subTest(name):
+                cfg = config.expand_suites(json.loads((ROOT / name).read_text()), ROOT)
+                self.assertEqual(config.config_hash(cfg), digest)
+                self.assertEqual(config.suite_version_of(cfg["tasks"]), SUITE_TASKS)
+
+
+class ErrorTest(unittest.TestCase):
+    def test_a_bad_setting_raises_the_message_the_cli_prints(self) -> None:
+        cases = {
+            "invalid cost_source 'x'": minimal(cost_source="x"),
+            "litellm.api_key must name an environment variable": minimal(litellm={"api_key": "sk-1"}),
+            "invalid recommend_within_pp -1": minimal(recommend_within_pp=-1),
+            "sandbox: ": minimal(sandbox={"type": "nope"}),
+            "sinks: ": minimal(sinks=[{"type": "nope"}]),
+        }
+        for message, cfg in cases.items():
+            with self.subTest(message), self.assertRaises(errors.ConfigError) as caught:
+                config.validate_config(cfg)
+            self.assertIn(message, str(caught.exception))
+
+    def test_an_insecure_url_raises(self) -> None:
+        with self.assertRaisesRegex(errors.ConfigError, "judge.base_url must use https"):
+            net.check_litellm_url("http://example.com", "judge.base_url")
+        net.check_litellm_url("http://localhost:4000")
+
+    def test_exit_on_config_error_exits_with_the_message(self) -> None:
+        with self.assertRaises(SystemExit) as caught, errors.exit_on_config_error():
+            raise errors.ConfigError("boom")
+        self.assertEqual(caught.exception.code, "boom")
+
+
+class WarningTest(unittest.TestCase):
+    def test_an_ignored_hidden_tests_key_is_returned_as_a_warning(self) -> None:
+        task = {"id": "t", "hidden_tests": "h", "graders": [{"type": "command", "command": "true"}]}
+        warnings = config.validate_config(minimal(tasks=[task]))
+        self.assertEqual(
+            warnings, ["warning: task t sets 'hidden_tests' but its graders have no hidden_tests grader: ignored"]
+        )
+
+
+class PrintedWarningTest(unittest.TestCase):
+    def test_validate_and_warn_prints_each_warning(self) -> None:
+        task = {"id": "t", "hidden_tests": "h", "graders": [{"type": "command", "command": "true"}]}
+        with fixtures.quiet() as out:
+            config.validate_and_warn(minimal(tasks=[task]))
+        self.assertIn("warning: task t sets 'hidden_tests'", out.getvalue())
+
+
+class EnvTest(unittest.TestCase):
+    def test_spend_keys_never_reach_the_base_env(self) -> None:
+        cfg = {"env_passthrough": ["HB_SPEND"], "litellm": {"api_key": "${HB_SPEND}"}}
+        with unittest.mock.patch.dict("os.environ", {"HB_SPEND": "secret"}):
+            self.assertNotIn("HB_SPEND", env.base_env(cfg))
+            self.assertEqual(env.expand_env("a-${HB_SPEND}"), "a-secret")
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+
 `tests/test_runners.py`:
 
 ```python
@@ -18752,8 +18957,12 @@ from unittest import mock
 
 import fake_litellm
 import fixtures
+from hbench.errors import ConfigError
 from hbench import grading
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import env as hbenv
+from hbench import net as hbnet
 from hbench.calibration import Calibration, write_calibration
 from hbench.graders._files import resolve_artifact
 from hbench.graders.base import GradeContext
@@ -19275,12 +19484,12 @@ class GraderLoggerTests(unittest.TestCase):
 
 class CheckUrlTests(unittest.TestCase):
     def test_the_message_names_the_setting_that_was_checked(self) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.check_litellm_url("http://litellm.example.com")
-        self.assertIn("litellm.base_url", str(cm.exception.code))
-        with self.assertRaises(SystemExit) as cm:
-            hb.check_litellm_url("http://litellm.example.com", "judge.base_url")
-        self.assertIn("judge.base_url", str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbnet.check_litellm_url("http://litellm.example.com")
+        self.assertIn("litellm.base_url", str(cm.exception))
+        with self.assertRaises(ConfigError) as cm:
+            hbnet.check_litellm_url("http://litellm.example.com", "judge.base_url")
+        self.assertIn("judge.base_url", str(cm.exception))
 
 
 def judge_section(**overrides: Any) -> dict[str, Any]:
@@ -19307,15 +19516,15 @@ class ValidateJudgeConfigTests(unittest.TestCase):
         return cfg
 
     def test_a_task_with_llm_rubric_needs_a_judge_section(self) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.validate_config(self.config())
-        self.assertIn("judge", str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(self.config())
+        self.assertIn("judge", str(cm.exception))
 
     def test_a_valid_section_passes_and_a_task_without_llm_rubric_needs_none(self) -> None:
         with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}):
-            hb.validate_config(self.config(judge_section()))
+            hbconfig.validate_config(self.config(judge_section()))
         cfg = fixtures.fake_config({})
-        hb.validate_config({**cfg, "judge": {"anything": "not checked without llm_rubric"}})
+        hbconfig.validate_config({**cfg, "judge": {"anything": "not checked without llm_rubric"}})
 
     def test_every_bad_option_exits_naming_the_key(self) -> None:
         bad_sections: list[tuple[Any, str]] = [
@@ -19340,29 +19549,31 @@ class ValidateJudgeConfigTests(unittest.TestCase):
         ]
         with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}):
             for section, word in bad_sections:
-                with self.assertRaises(SystemExit, msg=repr(section)) as cm:
-                    hb.validate_config(self.config(section))
-                self.assertIn(word, str(cm.exception.code), repr(section))
+                with self.assertRaises(ConfigError, msg=repr(section)) as cm:
+                    hbconfig.validate_config(self.config(section))
+                self.assertIn(word, str(cm.exception), repr(section))
 
     def test_an_unset_environment_variable_is_refused_for_a_task_that_needs_the_judge(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False) as env:
             env.pop("JUDGE_KEY", None)
-            with self.assertRaises(SystemExit) as cm:
-                hb.validate_config(self.config(judge_section()))
-        self.assertIn("JUDGE_KEY", str(cm.exception.code))
+            with self.assertRaises(ConfigError) as cm:
+                hbconfig.validate_config(self.config(judge_section()))
+        self.assertIn("JUDGE_KEY", str(cm.exception))
 
     def test_the_judge_key_must_not_reach_the_agents(self) -> None:
         cfg = self.config(judge_section())
         cfg["env_passthrough"] = ["JUDGE_KEY"]
-        with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}), self.assertRaises(SystemExit) as cm:
-            hb.validate_config(cfg)
-        self.assertIn("JUDGE_KEY", str(cm.exception.code))
-        self.assertEqual(hb.spend_key_vars(cfg), {"JUDGE_KEY"})
+        with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}), self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(cfg)
+        self.assertIn("JUDGE_KEY", str(cm.exception))
+        self.assertEqual(hbenv.spend_key_vars(cfg), {"JUDGE_KEY"})
 
     def test_a_task_that_names_the_grader_but_is_not_a_dict_does_not_count(self) -> None:
-        self.assertTrue(hb.uses_judge({"tasks": [rubric_task()]}))
-        self.assertFalse(hb.uses_judge({"tasks": [fixtures.fizzbuzz_task()]}))
-        self.assertFalse(hb.uses_judge({"tasks": [dict(fixtures.fizzbuzz_task(), graders=[{"type": "command"}])]}))
+        self.assertTrue(hbconfig.uses_judge({"tasks": [rubric_task()]}))
+        self.assertFalse(hbconfig.uses_judge({"tasks": [fixtures.fizzbuzz_task()]}))
+        self.assertFalse(
+            hbconfig.uses_judge({"tasks": [dict(fixtures.fizzbuzz_task(), graders=[{"type": "command"}])]})
+        )
 
 
 class MakeJudgeTests(unittest.TestCase):
@@ -19579,8 +19790,8 @@ class JudgeRunTests(RunTestCase, JudgeServerCase):
 
     def test_the_judge_key_is_not_in_the_agent_environment_and_is_redacted_in_logs(self) -> None:
         with mock.patch.dict(os.environ, {"FAKE_KEY": fake_litellm.KEY}):
-            self.assertNotIn("FAKE_KEY", hb.base_env(self.cfg))
-        self.assertEqual(hb.spend_key_vars(self.cfg), {"FAKE_KEY"})
+            self.assertNotIn("FAKE_KEY", hbenv.base_env(self.cfg))
+        self.assertEqual(hbenv.spend_key_vars(self.cfg), {"FAKE_KEY"})
 
 
 if __name__ == "__main__":
@@ -20189,6 +20400,7 @@ from pathlib import Path
 from typing import Any
 
 import fixtures
+from hbench import config as hbconfig
 from hbench import cli, suites
 from hbench.graders import grade_plan
 
@@ -20623,12 +20835,11 @@ class ExampleSuiteTests(unittest.TestCase):
             self.assertNotIn("fizzbuzz", [t["id"] for t in cfg["tasks"]], name)
 
     def test_the_example_suites_expand_into_engine_tasks_of_a_valid_config(self) -> None:
-        import harness_bench as hb
 
-        cfg = hb.expand_suites(
+        cfg = hbconfig.expand_suites(
             {"suites": ["suites/regression", "suites/examples-capability"], "tasks": []}, fixtures.ROOT
         )
-        hb.validate_config({**cfg, "harnesses": {}})
+        hbconfig.validate_config({**cfg, "harnesses": {}})
         self.assertEqual(len(cfg["tasks"]), 4)
 
 
@@ -22778,6 +22989,12 @@ class UrlAndNetworkTests(ServerTestCase, DoctorCase):
         self.assertIn("page_size=1", self.server.requests[1][1])
         self.assertEqual((checks["litellm health"].ok, checks["litellm spend key"].ok), (True, True))
 
+    def test_the_network_checks_find_the_engine_when_none_is_given(self) -> None:
+        self.server.route("/health/liveliness", ok("I'm alive!"))
+        self.server.route("/spend/logs/v2", ok({"data": [], "total_pages": 1}))
+        run_checks(self.cfg, self.base, True)
+        self.assertEqual([r[0] for r in self.server.requests], ["/health/liveliness", "/spend/logs/v2"])
+
     def test_a_spend_key_without_permission_fails_that_check_only(self) -> None:
         self.server.route("/health/liveliness", ok("I'm alive!"))
         self.server.route("/spend/logs/v2", (403, {}, {}))
@@ -23023,7 +23240,7 @@ from pathlib import Path
 from typing import Any
 
 import fixtures
-import harness_bench as hb
+from hbench import env as hbenv
 from hbench.core.models import RunInfo, TrialResult
 from hbench.plugins import SINK_GROUP, PluginError
 from hbench.sinks import Sink, SinkError, sink_secret_vars, sinks_for
@@ -23182,7 +23399,7 @@ class OtlpSectionTests(unittest.TestCase):
         self.assertEqual(sink_secret_vars(cfg), {"HB_ONE", "HB_TWO"})
         self.assertEqual(sink_secret_vars({"sinks": [{"type": "otlp", "headers": "x"}]}), set())
         self.assertEqual(sink_secret_vars({}), set())
-        self.assertEqual(hb.spend_key_vars(cfg), {"HB_ONE", "HB_TWO"})
+        self.assertEqual(hbenv.spend_key_vars(cfg), {"HB_ONE", "HB_TWO"})
 
 
 class Recording:

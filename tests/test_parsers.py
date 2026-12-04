@@ -6,6 +6,7 @@ from typing import Any
 
 import fixtures  # noqa: F401  (puts the repo root on sys.path)
 import harness_bench as hb
+from hbench import env as hbenv
 from hbench.runners import Usage
 
 
@@ -41,7 +42,7 @@ class JsonLinesTests(unittest.TestCase):
 
 class ExpandEnvTests(unittest.TestCase):
     def test_unset_variable_expands_to_empty_string(self) -> None:
-        self.assertEqual(hb.expand_env("a-${HB_SURELY_UNSET_VAR}-b"), "a--b")
+        self.assertEqual(hbenv.expand_env("a-${HB_SURELY_UNSET_VAR}-b"), "a--b")
 
 
 class ClaudeParserTests(unittest.TestCase):

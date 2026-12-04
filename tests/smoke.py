@@ -22,7 +22,8 @@ sys.path.insert(0, str(ROOT))
 import fake_collector  # noqa: E402
 import fake_litellm  # noqa: E402
 import fixtures  # noqa: E402
-import harness_bench as hb  # noqa: E402
+from hbench import net as hbnet  # noqa: E402
+from hbench.errors import ConfigError  # noqa: E402
 from hbench.sinks import otlp as hb_otlp  # noqa: E402
 
 PY = fixtures.PY
@@ -686,9 +687,9 @@ def main() -> None:
             ("http://litellm.example.com", False),
         ):
             try:
-                hb.check_litellm_url(url)
+                hbnet.check_litellm_url(url)
                 passed = True
-            except SystemExit:
+            except ConfigError:
                 passed = False
             check(passed == ok, f"url policy: {url} {'allowed' if ok else 'blocked'}")
         print("\nPASS")

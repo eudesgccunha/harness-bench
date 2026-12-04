@@ -11,9 +11,13 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench.errors import ConfigError
 from hbench import workspace
 from hbench import execution
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import env as hbenv
+from hbench import net as hbnet
 from hbench import textsafe
 from hbench.graders import Change
 from hbench.graders.diff_constraints import DiffConstraintsGrader
@@ -34,12 +38,12 @@ def base_config(**overrides: Any) -> dict[str, Any]:
 
 class ValidateConfigTests(unittest.TestCase):
     def assert_rejected(self, cfg: dict[str, Any], fragment: str) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.validate_config(cfg)
-        self.assertIn(fragment, str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(cfg)
+        self.assertIn(fragment, str(cm.exception))
 
     def test_valid_config_passes(self) -> None:
-        hb.validate_config(base_config())
+        hbconfig.validate_config(base_config())
 
     def test_task_id_with_separator_is_rejected(self) -> None:
         cfg = base_config(tasks=[dict(fixtures.fizzbuzz_task(), id="a/b")])
@@ -47,7 +51,7 @@ class ValidateConfigTests(unittest.TestCase):
 
     def test_a_suite_task_id_is_the_suite_name_and_the_task_id(self) -> None:
         cfg = base_config(tasks=[dict(fixtures.fizzbuzz_task(), id="demo/fizz", suite="demo")])
-        hb.validate_config(cfg)
+        hbconfig.validate_config(cfg)
 
     def test_a_suite_task_id_with_a_bad_shape_is_rejected(self) -> None:
         for task_id in ("demo", "demo/a/b", "demo/", "/fizz", ".x/fizz", "demo/.fizz", "demo/a b"):
@@ -78,17 +82,14 @@ class ValidateConfigTests(unittest.TestCase):
     def test_hidden_tests_without_a_hidden_tests_grader_warns(self) -> None:
         cfg = base_config()
         cfg["tasks"][0]["graders"] = [{"type": "command", "command": "true"}]
-        with fixtures.quiet() as out:
-            hb.validate_config(cfg)
-        self.assertIn("task fizzbuzz sets 'hidden_tests'", out.getvalue())
+        warnings = hbconfig.validate_config(cfg)
+        self.assertIn("task fizzbuzz sets 'hidden_tests'", "".join(warnings))
 
     def test_hidden_tests_with_the_grader_or_the_default_graders_does_not_warn(self) -> None:
         cfg = base_config()
-        with fixtures.quiet() as out:
-            hb.validate_config(cfg)
-            cfg["tasks"][0]["graders"] = [{"type": "hidden_tests"}, {"type": "command", "command": "true"}]
-            hb.validate_config(cfg)
-        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(hbconfig.validate_config(cfg), [])
+        cfg["tasks"][0]["graders"] = [{"type": "hidden_tests"}, {"type": "command", "command": "true"}]
+        self.assertEqual(hbconfig.validate_config(cfg), [])
 
     def test_harness_name_with_space_is_rejected(self) -> None:
         cfg = base_config()
@@ -101,8 +102,8 @@ class ValidateConfigTests(unittest.TestCase):
     def test_report_knobs_in_range_are_accepted(self) -> None:
         for key, value in (("recommend_within_pp", 0), ("recommend_within_pp", 100), ("target_ci_width", 0.5)):
             with self.subTest(key=key, value=value):
-                hb.validate_config(base_config(**{key: value}))
-        hb.validate_config(base_config(target_ci_width=1))
+                hbconfig.validate_config(base_config(**{key: value}))
+        hbconfig.validate_config(base_config(target_ci_width=1))
 
     def test_report_knobs_out_of_range_or_not_numbers_are_rejected(self) -> None:
         bad = (
@@ -147,7 +148,7 @@ class BaseEnvTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.update(HB_PASS="1", HB_SECRET="2", SPEND="3")
-        env = hb.base_env({"env_passthrough": ["HB_PASS", "HB_MISSING"], "litellm": {"api_key": "${SPEND}"}})
+        env = hbenv.base_env({"env_passthrough": ["HB_PASS", "HB_MISSING"], "litellm": {"api_key": "${SPEND}"}})
         self.assertEqual(("HB_PASS" in env, "HB_SECRET" in env, "SPEND" in env), (True, False, False))
 
     def test_spend_key_is_removed_even_when_allowlisted(self) -> None:
@@ -155,7 +156,7 @@ class BaseEnvTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ["TZ"] = "UTC"
-        env = hb.base_env({"litellm": {"api_key": "${TZ}"}})
+        env = hbenv.base_env({"litellm": {"api_key": "${TZ}"}})
         self.assertNotIn("TZ", env)
 
 
@@ -912,11 +913,11 @@ class ProtectedPathTests(unittest.TestCase):
 class CheckLitellmUrlTests(unittest.TestCase):
     def test_https_and_localhost_http_are_allowed(self) -> None:
         for url in ("https://litellm.example.com", "http://localhost:4000", "http://127.0.0.1:1"):
-            hb.check_litellm_url(url)
+            hbnet.check_litellm_url(url)
 
     def test_plain_http_to_a_remote_host_is_rejected(self) -> None:
-        with self.assertRaises(SystemExit):
-            hb.check_litellm_url("http://litellm.example.com")
+        with self.assertRaises(ConfigError):
+            hbnet.check_litellm_url("http://litellm.example.com")
 
 
 if __name__ == "__main__":

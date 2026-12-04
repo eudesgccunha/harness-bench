@@ -23,6 +23,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from hbench import config as configuration
+from hbench import errors
 from hbench.core.models import RunInfo, TrialResult, TrialSpec
 from hbench.profiles import apply_litellm_profile
 from hbench.results import ResumeError, RunWriter, read_run, trial_lock
@@ -78,10 +80,11 @@ def _exits_as(error: type[ApiError]) -> Iterator[None]:
 
 def config_from(raw: Mapping[str, Any], base: Path) -> Config:
     """The `Config` of an already parsed config file living in `base`."""
-    engine = _engine()
-    with _exits_as(ConfigError):
-        expanded: Mapping[str, Any] = engine.expand_suites(raw, base)
-        engine.validate_config(expanded)
+    try:
+        expanded = configuration.expand_suites(raw, base)
+        configuration.validate_and_warn(expanded)
+    except errors.ConfigError as e:
+        raise ConfigError(str(e)) from None
     return Config(cfg=expanded, base=base)
 
 
@@ -108,8 +111,7 @@ def _reps(config: Config, reps: int | None) -> int:
 
 
 def _config_hash(config: Config) -> str:
-    result: str = _engine().config_hash(config.cfg)
-    return result
+    return configuration.config_hash(config.cfg)
 
 
 def start_run(config: Config, *, only: Sequence[str] | None = None, reps: int | None = None) -> RunInfo:

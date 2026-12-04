@@ -9,9 +9,11 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench.errors import ConfigError
 from hbench import grading
 from hbench import execution
 import harness_bench as hb
+from hbench import config as hbconfig
 from hbench import workspace
 from hbench.core.models import INFRA_REASONS, TerminationReason
 from hbench.judge import JudgeError
@@ -477,7 +479,8 @@ class SuiteVersionTests(unittest.TestCase):
 
     def test_the_hash_does_not_depend_on_where_the_suite_is_checked_out(self) -> None:
         self.assertEqual(
-            hb.suite_version_of([self.suite_task("/one/s")]), hb.suite_version_of([self.suite_task("/other/place/s")])
+            hbconfig.suite_version_of([self.suite_task("/one/s")]),
+            hbconfig.suite_version_of([self.suite_task("/other/place/s")]),
         )
 
     def test_the_hash_follows_which_directories_the_task_uses(self) -> None:
@@ -485,12 +488,12 @@ class SuiteVersionTests(unittest.TestCase):
         for key in ("repo", "hidden_tests", "solution"):
             with self.subTest(key=key):
                 b = self.suite_task("/one/s", **{key: f"/one/s/other/{key}"})
-                self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+                self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
     def test_a_git_url_repo_stays_in_the_hash(self) -> None:
         a = self.suite_task("/one/s", repo="https://example.com/x.git")
         b = self.suite_task("/one/s", repo="https://example.com/y.git")
-        self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+        self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
 
 class ConfigTaskKeyTests(RunTestCase):
@@ -505,8 +508,8 @@ class ConfigTaskKeyTests(RunTestCase):
 
     def test_the_check_runs_without_a_suites_key_too(self) -> None:
         self.cfg["tasks"] = [dict(fixtures.fizzbuzz_task(), suite="x")]
-        with self.assertRaises(SystemExit):
-            hb.expand_suites(self.cfg, self.base)
+        with self.assertRaises(ConfigError):
+            hbconfig.expand_suites(self.cfg, self.base)
 
 
 class AggregateTests(unittest.TestCase):
