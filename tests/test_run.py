@@ -9,7 +9,12 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench.errors import ConfigError
+from hbench import grading
+from hbench import execution
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import workspace
 from hbench.core.models import INFRA_REASONS, TerminationReason
 from hbench.judge import JudgeError
 from hbench.sandboxes import SandboxError
@@ -51,7 +56,7 @@ class CmdRunTests(RunTestCase):
         self.assertIn("No sandbox configured", str(cm.exception.code))
 
     def test_a_git_older_than_2_40_still_runs_with_the_attributes_file_alone(self) -> None:
-        with mock.patch.object(hb, "git_version", return_value=(2, 34)):
+        with mock.patch.object(workspace, "git_version", return_value=(2, 34)):
             fixtures.call_quiet(hb.cmd_run, args(only=["claude"]), self.cfg, self.base)
         self.assertEqual([r["passed"] for r in rows_of(self.base)], [True])
 
@@ -431,7 +436,7 @@ class RunTaskAttemptTests(unittest.TestCase):
 
     def attempt(self, task: dict[str, Any], solution: Path | None) -> bool:
         with fixtures.quiet():
-            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution)
+            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution, [])
 
     def test_a_solution_is_not_copied_through_a_symlink_the_repo_left_in_the_workdir(self) -> None:
         (self.repo / "esc").symlink_to("../..", target_is_directory=True)  # from the workdir: the dir above `work`
@@ -474,7 +479,8 @@ class SuiteVersionTests(unittest.TestCase):
 
     def test_the_hash_does_not_depend_on_where_the_suite_is_checked_out(self) -> None:
         self.assertEqual(
-            hb.suite_version_of([self.suite_task("/one/s")]), hb.suite_version_of([self.suite_task("/other/place/s")])
+            hbconfig.suite_version_of([self.suite_task("/one/s")]),
+            hbconfig.suite_version_of([self.suite_task("/other/place/s")]),
         )
 
     def test_the_hash_follows_which_directories_the_task_uses(self) -> None:
@@ -482,12 +488,12 @@ class SuiteVersionTests(unittest.TestCase):
         for key in ("repo", "hidden_tests", "solution"):
             with self.subTest(key=key):
                 b = self.suite_task("/one/s", **{key: f"/one/s/other/{key}"})
-                self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+                self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
     def test_a_git_url_repo_stays_in_the_hash(self) -> None:
         a = self.suite_task("/one/s", repo="https://example.com/x.git")
         b = self.suite_task("/one/s", repo="https://example.com/y.git")
-        self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+        self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
 
 class ConfigTaskKeyTests(RunTestCase):
@@ -502,8 +508,8 @@ class ConfigTaskKeyTests(RunTestCase):
 
     def test_the_check_runs_without_a_suites_key_too(self) -> None:
         self.cfg["tasks"] = [dict(fixtures.fizzbuzz_task(), suite="x")]
-        with self.assertRaises(SystemExit):
-            hb.expand_suites(self.cfg, self.base)
+        with self.assertRaises(ConfigError):
+            hbconfig.expand_suites(self.cfg, self.base)
 
 
 class AggregateTests(unittest.TestCase):
@@ -608,7 +614,7 @@ class InfraRetryTests(RunTestCase):
             if lost is not None:
                 lost.append("the container could not be shown to be gone")
 
-        with mock.patch.object(hb, "end_step_or_record", container_not_gone):
+        with mock.patch.object(execution, "end_step_or_record", container_not_gone):
             (trial,) = self.run_with("rate-limit")
         self.assertEqual(self.agent_runs(), 1)
         self.assertNotIn("retry ", self.out)
@@ -705,8 +711,8 @@ class GradeTrialInfraTests(unittest.TestCase):
         judge.score.side_effect = JudgeError("x")
         plan = mock.Mock(graders=[Grader()], mode="all", weights=None, threshold=None)
         infra: list[TerminationReason] = []
-        with mock.patch.object(hb, "compose", return_value=(False, None)), fixtures.quiet():
-            passed, results = hb.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
+        with mock.patch.object(grading, "compose", return_value=(False, None)), fixtures.quiet():
+            passed, results = grading.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
         self.assertEqual(
             (passed, [r.passed for r in results], infra), (False, [False], [TerminationReason.GRADER_ERROR])
         )

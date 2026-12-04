@@ -18,6 +18,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from hbench import config as configuration
+from hbench import execution
+from hbench.env import base_env, env_var_names, expand_env
+from hbench.errors import ConfigError
+from hbench.net import check_litellm_url
 from hbench.sandboxes import Sandbox
 from hbench.sandboxes.docker import DockerSandbox
 from hbench.suites import SuiteError
@@ -34,29 +39,29 @@ class Check:
 
 
 def run_checks(cfg: Mapping[str, Any], base: Path, network: bool, engine: ModuleType | None = None) -> list[Check]:
-    """Every check of `cfg` (as loaded from the config file in `base`). `engine` is the `harness_bench` module
-    (found like the CLI finds it when not given). An invalid config is one failed `config` check: nothing else can
-    be judged then."""
-    if engine is None:
-        from hbench.cli import _engine  # here, not at the top: the CLI imports this module
-
-        engine = _engine()
+    """Every check of `cfg` (as loaded from the config file in `base`). `engine` is the `harness_bench` module, used
+    only for the `network` checks (found like the CLI finds it when not given). An invalid config is one failed
+    `config` check: nothing else can be judged then."""
     try:
-        expanded = engine.expand_suites(cfg, base)
-        engine.validate_config(expanded)
-    except SystemExit as e:  # the engine reports a config error by exiting with the message
-        return [Check("config", False, str(e.code))]
+        expanded = configuration.expand_suites(cfg, base)
+        configuration.validate_and_warn(expanded)
+    except ConfigError as e:
+        return [Check("config", False, str(e))]
     except (KeyError, SuiteError) as e:
         return [Check("config", False, f"missing or invalid setting: {e}")]
-    sandbox: Sandbox = engine.make_sandbox(expanded)
-    env = engine.base_env(expanded)
-    checks = [Check("config", True, "valid"), _env_check(expanded, engine)]
-    checks += _sandbox_checks(sandbox, expanded, engine, env)
+    sandbox = configuration.make_sandbox(expanded)
+    env = base_env(expanded)
+    checks = [Check("config", True, "valid"), _env_check(expanded)]
+    checks += _sandbox_checks(sandbox, env)
     image_ready = all(c.ok for c in checks if c.name == "sandbox")
-    checks += _harness_checks(expanded, sandbox, image_ready, engine, env)
-    urls = _url_checks(expanded, engine)
+    checks += _harness_checks(expanded, sandbox, image_ready, env)
+    urls = _url_checks(expanded)
     checks += urls
     if network and urls[0].ok and not urls[0].warning and expanded.get("litellm"):
+        if engine is None:
+            from hbench.cli import _engine  # here, not at the top: the CLI imports this module
+
+            engine = _engine()
         checks += _network_checks(expanded["litellm"], engine)
     return checks
 
@@ -64,18 +69,18 @@ def run_checks(cfg: Mapping[str, Any], base: Path, network: bool, engine: Module
 # ---------------------------------------------------------------- environment
 
 
-def _referenced_variables(cfg: Mapping[str, Any], engine: ModuleType) -> list[str]:
+def _referenced_variables(cfg: Mapping[str, Any]) -> list[str]:
     """Every variable a `${VAR}` of the config reads: harness env, `litellm` and `judge`."""
     values = [v for harness in cfg["harnesses"].values() for v in harness.get("env", {}).values()]
     for section in ("litellm", "judge"):
         values += [v for v in (cfg.get(section) or {}).values() if isinstance(v, str)]
-    return sorted({name for value in values for name in engine.env_var_names(value)})
+    return sorted({name for value in values for name in env_var_names(value)})
 
 
-def _env_check(cfg: Mapping[str, Any], engine: ModuleType) -> Check:
+def _env_check(cfg: Mapping[str, Any]) -> Check:
     """A `${VAR}` that is not set is a failure (it would expand to nothing); an `env_passthrough` name that is not
     set is only passed on when it is, so it is a warning."""
-    names = _referenced_variables(cfg, engine)
+    names = _referenced_variables(cfg)
     missing = [name for name in names if not os.environ.get(name)]
     unset_passthrough = [name for name in cfg.get("env_passthrough", []) if name not in os.environ]
     if missing:
@@ -89,10 +94,10 @@ def _env_check(cfg: Mapping[str, Any], engine: ModuleType) -> Check:
 # ---------------------------------------------------------------- sandbox
 
 
-def _run(engine: ModuleType, argv: list[str], env: Mapping[str, str], cwd: Path | None = None) -> tuple[int, str, str]:
-    """`(returncode, stdout, stderr)` of a helper command through the engine's `run_proc`; 127 when it is missing."""
+def _run(argv: list[str], env: Mapping[str, str], cwd: Path | None = None) -> tuple[int, str, str]:
+    """`(returncode, stdout, stderr)` of a helper command through `run_proc`; 127 when it is missing."""
     try:
-        rc, _, out, err = engine.run_proc(argv, cwd, env, PROBE_TIMEOUT_S)
+        rc, _, out, err = execution.run_proc(argv, cwd, env, PROBE_TIMEOUT_S)
     except OSError as e:
         return 127, "", f"{argv[0]}: {e.strerror}"
     return rc, out, err
@@ -102,17 +107,15 @@ def _first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
-def _sandbox_checks(
-    sandbox: Sandbox, cfg: Mapping[str, Any], engine: ModuleType, env: Mapping[str, str]
-) -> list[Check]:
+def _sandbox_checks(sandbox: Sandbox, env: Mapping[str, str]) -> list[Check]:
     if not isinstance(sandbox, DockerSandbox):
         note = "" if sandbox.isolated else ": no isolation, a run needs --allow-unsandboxed"
         return [Check("sandbox", True, sandbox.describe() + note)]
-    return [_image_check(sandbox, engine, env), _network_check(sandbox, engine, env)]
+    return [_image_check(sandbox, env), _network_check(sandbox, env)]
 
 
-def _image_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, str]) -> Check:
-    rc, out, err = _run(engine, ["docker", "image", "inspect", sandbox.image], env)
+def _image_check(sandbox: DockerSandbox, env: Mapping[str, str]) -> Check:
+    rc, out, err = _run(["docker", "image", "inspect", sandbox.image], env)
     if rc:
         reason = _first_line(err) or f"exit {rc}"
         return Check(
@@ -130,11 +133,11 @@ def _image_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, s
     return Check("sandbox", True, f"{sandbox.describe()}, image present")
 
 
-def _network_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, str]) -> Check:
+def _network_check(sandbox: DockerSandbox, env: Mapping[str, str]) -> Check:
     if sandbox.network == "none":
         return Check("network", True, "none: no network inside the container")
     create = f"docker network create --internal {sandbox.network}"
-    rc, out, err = _run(engine, ["docker", "network", "inspect", sandbox.network], env)
+    rc, out, err = _run(["docker", "network", "inspect", sandbox.network], env)
     if rc:
         return Check("network", False, f"docker has no network {sandbox.network!r} ({_first_line(err)}): {create}")
     try:
@@ -155,9 +158,7 @@ def _network_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str,
 # ---------------------------------------------------------------- harness CLIs
 
 
-def _harness_checks(
-    cfg: Mapping[str, Any], sandbox: Sandbox, image_ready: bool, engine: ModuleType, env: Mapping[str, str]
-) -> list[Check]:
+def _harness_checks(cfg: Mapping[str, Any], sandbox: Sandbox, image_ready: bool, env: Mapping[str, str]) -> list[Check]:
     """One check per harness of the matrix: its CLI is where the sandbox runs it."""
     names = list(dict.fromkeys(pair["harness"] for pair in cfg["matrix"]))
     checks = []
@@ -167,7 +168,7 @@ def _harness_checks(
         if cli is None:
             checks.append(Check(f"harness {name}", True, "no command to look up"))
         elif isinstance(sandbox, DockerSandbox):
-            checks.append(_probe_in_container(name, cli, sandbox, image_ready, engine, env))
+            checks.append(_probe_in_container(name, cli, sandbox, image_ready, env))
         else:
             checks.append(_look_up_on_path(name, cli, sandbox))
     return checks
@@ -188,7 +189,7 @@ def _look_up_on_path(name: str, cli: str, sandbox: Sandbox) -> Check:
 
 
 def _probe_in_container(
-    name: str, cli: str, sandbox: DockerSandbox, image_ready: bool, engine: ModuleType, env: Mapping[str, str]
+    name: str, cli: str, sandbox: DockerSandbox, image_ready: bool, env: Mapping[str, str]
 ) -> Check:
     """`<cli> --version` in the sandbox, with the limits and the no-network default of an agent."""
     check = f"harness {name}"
@@ -196,10 +197,10 @@ def _probe_in_container(
         return Check(check, False, "not checked: the image is not available")
     with tempfile.TemporaryDirectory(prefix="harness-bench-doctor-") as tmp:
         workdir, env_file = Path(tmp), Path(tmp) / "env"
-        engine.write_env_file({}, env_file)
+        execution.write_env_file({}, env_file)
         session = sandbox.create(workdir, f"doctor-{secrets.token_hex(4)}")  # a name of its own per invocation
         try:
-            rc, out, err = _run(engine, session.argv([cli, "--version"], env_file), env, workdir)
+            rc, out, err = _run(session.argv([cli, "--version"], env_file), env, workdir)
         finally:
             session.destroy()
     if rc:
@@ -210,7 +211,7 @@ def _probe_in_container(
 # ---------------------------------------------------------------- URLs and the gateway
 
 
-def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
+def _url_checks(cfg: Mapping[str, Any]) -> list[Check]:
     """The LiteLLM and judge URLs follow the https rule (http only for localhost)."""
     urls = {
         f"{section}.base_url": str(cfg[section]["base_url"])
@@ -221,14 +222,14 @@ def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
         return [Check("urls", True, "no litellm or judge section")]
     problems, unset = [], []
     for setting, raw in urls.items():
-        missing = sorted(n for n in engine.env_var_names(raw) if not os.environ.get(n))
+        missing = sorted(n for n in env_var_names(raw) if not os.environ.get(n))
         if missing:
             unset += missing
             continue
         try:
-            engine.check_litellm_url(engine.expand_env(raw), setting)
-        except SystemExit as e:
-            problems.append(str(e.code))
+            check_litellm_url(expand_env(raw), setting)
+        except ConfigError as e:
+            problems.append(str(e))
     if problems:
         return [Check("urls", False, "; ".join(problems))]
     if unset:
@@ -238,7 +239,7 @@ def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
 
 def _network_checks(litellm: Mapping[str, Any], engine: ModuleType) -> list[Check]:
     """One `GET` of the health endpoint and one of a single page of spend logs, both to the configured gateway."""
-    url, key = engine.expand_env(litellm["base_url"]), engine.expand_env(litellm.get("api_key", ""))
+    url, key = expand_env(litellm["base_url"]), expand_env(litellm.get("api_key", ""))
     now = datetime.now(UTC)
     fmt = "%Y-%m-%d %H:%M:%S"
     spend = {"start_date": (now - timedelta(hours=1)).strftime(fmt), "end_date": now.strftime(fmt)}

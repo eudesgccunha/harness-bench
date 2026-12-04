@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import fixtures
+from hbench import config as hbconfig
 from hbench import cli, suites
 from hbench.graders import grade_plan
 
@@ -441,12 +442,11 @@ class ExampleSuiteTests(unittest.TestCase):
             self.assertNotIn("fizzbuzz", [t["id"] for t in cfg["tasks"]], name)
 
     def test_the_example_suites_expand_into_engine_tasks_of_a_valid_config(self) -> None:
-        import harness_bench as hb
 
-        cfg = hb.expand_suites(
+        cfg = hbconfig.expand_suites(
             {"suites": ["suites/regression", "suites/examples-capability"], "tasks": []}, fixtures.ROOT
         )
-        hb.validate_config({**cfg, "harnesses": {}})
+        hbconfig.validate_config({**cfg, "harnesses": {}})
         self.assertEqual(len(cfg["tasks"]), 4)
 
 

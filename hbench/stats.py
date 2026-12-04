@@ -89,6 +89,14 @@ def bootstrap_ratio_ci(
     return stats[int(tail * n_boot)], stats[min(n_boot - 1, int((1 - tail) * n_boot))]
 
 
+def percentile(values: Sequence[float], level: float) -> float:
+    """Nearest-rank percentile: the smallest value with at least `level` of the values at or below it. It is always
+    one of the values, so a small sample is not interpolated into a latency that never happened."""
+    if not values or not 0 <= level <= 1:
+        raise ValueError(f"need values and a level from 0 to 1, got {len(values)} value(s) and {level}")
+    return sorted(values)[max(math.ceil(level * len(values) - 1e-9), 1) - 1]
+
+
 def mcnemar_exact(b: int, c: int) -> float:
     """Two-sided exact McNemar p-value for `b` and `c` discordant pairs."""
     n = b + c

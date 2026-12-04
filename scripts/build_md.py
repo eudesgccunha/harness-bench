@@ -92,6 +92,15 @@ HBENCH_SOURCES = [
     "hbench/report.py",
     "hbench/profiles.py",
     "hbench/suites.py",
+    "hbench/textsafe.py",
+    "hbench/errors.py",
+    "hbench/env.py",
+    "hbench/config.py",
+    "hbench/planning.py",
+    "hbench/execution.py",
+    "hbench/grading.py",
+    "hbench/attempt.py",
+    "hbench/workspace.py",
     "hbench/api.py",
     "hbench/cli.py",
     "hbench/__main__.py",
@@ -103,6 +112,9 @@ HBENCH_TESTS = [
     "tests/test_stats.py",
     "tests/test_report.py",
     "tests/test_cli.py",
+    "tests/test_config.py",
+    "tests/test_planning.py",
+    "tests/test_release.py",
     "tests/test_runners.py",
     "tests/test_graders.py",
     "tests/test_artifact_graders.py",
@@ -293,6 +305,7 @@ Besides the cost and token columns, the main table of `summary.md` shows how sur
 
 | Column or section | Meaning |
 |---|---|
+| `Time (s)`, `p50 (s)`, `p95 (s)` | Mean, median and 95th percentile of the trial latency (nearest rank, so always a measured value). Trials with status `error` are left out. With fewer than 20 trials p95 is the slowest one. |
 | `Pass 95% CI` | Wilson score interval of the pass rate. |
 | `pass@k` | Chance that at least one of k runs of a task passes (capability), averaged over tasks. k is the smallest number of runs any task has for the pair, shown as `(k=3)`. With k = 1 it equals the pass rate. |
 | `pass^k` | Chance that all k runs pass (consistency), averaged over tasks. |
@@ -607,7 +620,7 @@ python3 -m hbench suite validate [--config C] PATH...       # static checks and 
 python3 -m hbench suite validate --run --allow-unsandboxed PATH...
 ```
 
-`--run` is the behavioral check: for every task the graders must **fail** on the untouched repo and **pass** once `solution` is copied in. It runs repo and test code, so it goes through the same engine path as `run` (workdir outside the repo, `wrap()`, env allowlist, redacted logs) and follows the same sandbox rule: set `sandbox.prefix` in a `--config`, or pass `--allow-unsandboxed` inside a disposable VM. One line per task: `ok`, `trivially passing` or `solution fails`; the exit code is 1 when any task is not ok.
+`--run` is the behavioral check: for every task the graders must **fail** on the untouched repo and **pass** once `solution` is copied in. It runs repo and test code, so it goes through the same engine path as `run` (workdir outside the repo, `wrap()`, env allowlist, redacted logs) and follows the same sandbox rule: set `sandbox.prefix` in a `--config`, or pass `--allow-unsandboxed` inside a disposable VM. One line per task: `ok`, `trivially passing`, `solution fails` or `container lost` (a container could not be shown to be gone, so the task fails and the other tasks are still checked); the exit code is 1 when any task is not ok. A sandbox that cannot be removed at the end is only a warning.
 
 The report adds `## By suite kind` (solved/runs per pair for each kind) when the trials come from more than one kind, and a warning for every regression task a non-null pair did not solve. Without suites the report does not change.
 

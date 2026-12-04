@@ -14,7 +14,12 @@ from unittest import mock
 
 import fake_litellm
 import fixtures
+from hbench.errors import ConfigError
+from hbench import grading
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import env as hbenv
+from hbench import net as hbnet
 from hbench.calibration import Calibration, write_calibration
 from hbench.graders._files import resolve_artifact
 from hbench.graders.base import GradeContext
@@ -513,7 +518,7 @@ class JudgePostTests(JudgeServerCase):
 class GraderLoggerTests(unittest.TestCase):
     def test_the_log_is_redacted_whole_and_then_cut(self) -> None:
         logs, secret = fixtures.tmpdir(self), fixtures.fake_secret("grader-log")
-        log = hb.grader_logger(logs, "tag", [secret])("g")
+        log = grading.grader_logger(logs, "tag", [secret])("g")
         log("reason: " + secret + "\n")
         text = (logs / "tag.g.log").read_text()
         self.assertIn("***REDACTED***", text)
@@ -521,27 +526,27 @@ class GraderLoggerTests(unittest.TestCase):
 
     def test_a_secret_that_straddles_the_cut_leaves_no_fragment(self) -> None:
         logs, secret = fixtures.tmpdir(self), fixtures.fake_secret("straddle")
-        with mock.patch.object(hb, "MAX_GRADER_LOG_CHARS", 20):
-            hb.grader_logger(logs, "tag", [secret])("g")("x" * 15 + secret)
+        with mock.patch.object(grading, "MAX_GRADER_LOG_CHARS", 20):
+            grading.grader_logger(logs, "tag", [secret])("g")("x" * 15 + secret)
         text = (logs / "tag.g.log").read_text()
         self.assertNotIn(secret[:3], text)
         self.assertTrue(text.endswith("[log cut]\n"))
 
     def test_a_new_trial_starts_with_an_empty_log(self) -> None:
         logs = fixtures.tmpdir(self)
-        hb.grader_logger(logs, "tag", [])("g")("old\n")
-        hb.grader_logger(logs, "tag", [])("g")
+        grading.grader_logger(logs, "tag", [])("g")("old\n")
+        grading.grader_logger(logs, "tag", [])("g")
         self.assertFalse((logs / "tag.g.log").exists())
 
 
 class CheckUrlTests(unittest.TestCase):
     def test_the_message_names_the_setting_that_was_checked(self) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.check_litellm_url("http://litellm.example.com")
-        self.assertIn("litellm.base_url", str(cm.exception.code))
-        with self.assertRaises(SystemExit) as cm:
-            hb.check_litellm_url("http://litellm.example.com", "judge.base_url")
-        self.assertIn("judge.base_url", str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbnet.check_litellm_url("http://litellm.example.com")
+        self.assertIn("litellm.base_url", str(cm.exception))
+        with self.assertRaises(ConfigError) as cm:
+            hbnet.check_litellm_url("http://litellm.example.com", "judge.base_url")
+        self.assertIn("judge.base_url", str(cm.exception))
 
 
 def judge_section(**overrides: Any) -> dict[str, Any]:
@@ -568,15 +573,15 @@ class ValidateJudgeConfigTests(unittest.TestCase):
         return cfg
 
     def test_a_task_with_llm_rubric_needs_a_judge_section(self) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.validate_config(self.config())
-        self.assertIn("judge", str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(self.config())
+        self.assertIn("judge", str(cm.exception))
 
     def test_a_valid_section_passes_and_a_task_without_llm_rubric_needs_none(self) -> None:
         with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}):
-            hb.validate_config(self.config(judge_section()))
+            hbconfig.validate_config(self.config(judge_section()))
         cfg = fixtures.fake_config({})
-        hb.validate_config({**cfg, "judge": {"anything": "not checked without llm_rubric"}})
+        hbconfig.validate_config({**cfg, "judge": {"anything": "not checked without llm_rubric"}})
 
     def test_every_bad_option_exits_naming_the_key(self) -> None:
         bad_sections: list[tuple[Any, str]] = [
@@ -601,29 +606,31 @@ class ValidateJudgeConfigTests(unittest.TestCase):
         ]
         with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}):
             for section, word in bad_sections:
-                with self.assertRaises(SystemExit, msg=repr(section)) as cm:
-                    hb.validate_config(self.config(section))
-                self.assertIn(word, str(cm.exception.code), repr(section))
+                with self.assertRaises(ConfigError, msg=repr(section)) as cm:
+                    hbconfig.validate_config(self.config(section))
+                self.assertIn(word, str(cm.exception), repr(section))
 
     def test_an_unset_environment_variable_is_refused_for_a_task_that_needs_the_judge(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False) as env:
             env.pop("JUDGE_KEY", None)
-            with self.assertRaises(SystemExit) as cm:
-                hb.validate_config(self.config(judge_section()))
-        self.assertIn("JUDGE_KEY", str(cm.exception.code))
+            with self.assertRaises(ConfigError) as cm:
+                hbconfig.validate_config(self.config(judge_section()))
+        self.assertIn("JUDGE_KEY", str(cm.exception))
 
     def test_the_judge_key_must_not_reach_the_agents(self) -> None:
         cfg = self.config(judge_section())
         cfg["env_passthrough"] = ["JUDGE_KEY"]
-        with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}), self.assertRaises(SystemExit) as cm:
-            hb.validate_config(cfg)
-        self.assertIn("JUDGE_KEY", str(cm.exception.code))
-        self.assertEqual(hb.spend_key_vars(cfg), {"JUDGE_KEY"})
+        with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}), self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(cfg)
+        self.assertIn("JUDGE_KEY", str(cm.exception))
+        self.assertEqual(hbenv.spend_key_vars(cfg), {"JUDGE_KEY"})
 
     def test_a_task_that_names_the_grader_but_is_not_a_dict_does_not_count(self) -> None:
-        self.assertTrue(hb.uses_judge({"tasks": [rubric_task()]}))
-        self.assertFalse(hb.uses_judge({"tasks": [fixtures.fizzbuzz_task()]}))
-        self.assertFalse(hb.uses_judge({"tasks": [dict(fixtures.fizzbuzz_task(), graders=[{"type": "command"}])]}))
+        self.assertTrue(hbconfig.uses_judge({"tasks": [rubric_task()]}))
+        self.assertFalse(hbconfig.uses_judge({"tasks": [fixtures.fizzbuzz_task()]}))
+        self.assertFalse(
+            hbconfig.uses_judge({"tasks": [dict(fixtures.fizzbuzz_task(), graders=[{"type": "command"}])]})
+        )
 
 
 class MakeJudgeTests(unittest.TestCase):
@@ -840,8 +847,8 @@ class JudgeRunTests(RunTestCase, JudgeServerCase):
 
     def test_the_judge_key_is_not_in_the_agent_environment_and_is_redacted_in_logs(self) -> None:
         with mock.patch.dict(os.environ, {"FAKE_KEY": fake_litellm.KEY}):
-            self.assertNotIn("FAKE_KEY", hb.base_env(self.cfg))
-        self.assertEqual(hb.spend_key_vars(self.cfg), {"FAKE_KEY"})
+            self.assertNotIn("FAKE_KEY", hbenv.base_env(self.cfg))
+        self.assertEqual(hbenv.spend_key_vars(self.cfg), {"FAKE_KEY"})
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ current name in the existing config and results format until Phase 1 migrates it
 | Plan term | Current name | Meaning |
 |---|---|---|
 | Target | pair, matrix entry (`{"harness", "model"}`) | One candidate: harness × model. |
-| Trial | run, one `results.jsonl` row; contract model `TrialResult` (`trials.jsonl`) | One attempt of one target on one task, keyed by `(task, harness, model, rep)`. |
+| Trial | run, one `results.jsonl` row; contract model `TrialResult` (`trials.jsonl`) | The recorded result of one target on one task for one rep, keyed by `(task, harness, model, rep)`. It comes from one or more attempts; the last one counts. |
+| Attempt | `hbench/attempt.py`, `_Attempt`, `_attempt_trial` | One pass from a fresh workdir to the grading verdict. In a run it belongs to a trial, and an infrastructure failure is retried with a new attempt, up to 2 retries ([ADR 0014](docs/adr/0014-termination-reason-and-error-status.md)); it is not recorded by itself. `suite validate --run` makes attempts that belong to no trial. |
 | Rep | `rep` | Index of a repeated trial, from 1. |
 | Run | one `harness_bench.py run` call; contract model `RunInfo` (`run.json`) | All trials of one invocation, identified by `run_id`. |
 | Suite | a directory with `suite.json` (`hbench/suites.py`), listed in the config key `suites`; plain `tasks` in the config still work | A named, versioned list of tasks of one kind. Task ids become `<suite>/<task>`. `RunInfo.suite_version` records `name@version` of every suite used. |

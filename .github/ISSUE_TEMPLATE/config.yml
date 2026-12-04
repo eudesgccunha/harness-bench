@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or "how do I...?"
+    url: https://github.com/eudesgccunha/harness-bench/discussions
+    about: Ask in Discussions, not in an issue.
+  - name: Security vulnerability
+    url: https://github.com/eudesgccunha/harness-bench/security/advisories/new
+    about: Report it privately. Do not open a public issue.

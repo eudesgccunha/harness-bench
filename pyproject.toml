@@ -2,7 +2,7 @@
 
 [project]
 name = "harness-bench"
-version = "0.0.0"
+version = "0.1.0rc1"
 requires-python = ">=3.12"
 # The runtime is standard library only (ADR 0001). Dev tools live in the dev group (ADR 0004).
 dependencies = []

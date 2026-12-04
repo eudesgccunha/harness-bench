@@ -17,6 +17,7 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import results
 from hbench.core.convert import row_from_trial, trial_from_row, trials_from_rows
@@ -576,13 +577,13 @@ class ResumeRunTests(RunTestCase):
         leftover = work / ".fizzbuzz__pi__p_nofix__r1.env"
         leftover.write_text("SECRET=1")
         seen: list[bool] = []
-        real_write = hb.write_env_file
+        real_write = execution.write_env_file
 
         def spy(env: Any, path: Path) -> None:
             seen.append(path.exists() and path.read_text() == "SECRET=1")
             real_write(env, path)
 
-        with mock.patch.object(hb, "write_env_file", spy):
+        with mock.patch.object(execution, "write_env_file", spy):
             self.cmd_run(resume=run_dir.name)
         self.assertEqual((bool(seen), any(seen), leftover.exists()), (True, False, False))
 

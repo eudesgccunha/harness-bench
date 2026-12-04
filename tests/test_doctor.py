@@ -12,6 +12,7 @@ from unittest import mock
 
 import fake_docker
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import cli
 from hbench.doctor import Check, run_checks
@@ -182,7 +183,7 @@ class DockerChecksTests(DoctorCase):
 
     def test_a_machine_without_docker_fails_the_image_check_with_the_reason(self) -> None:
         self.use_docker()
-        with mock.patch.object(hb, "run_proc", side_effect=FileNotFoundError(2, "No such file or directory")):
+        with mock.patch.object(execution, "run_proc", side_effect=FileNotFoundError(2, "No such file or directory")):
             checks = self.checks()
         self.assertFalse(checks["sandbox"].ok)
         self.assertIn("docker: No such file or directory", checks["sandbox"].detail)
@@ -278,6 +279,12 @@ class UrlAndNetworkTests(ServerTestCase, DoctorCase):
         self.assertEqual([r[2] for r in self.server.requests], ["Bearer k-test"] * 2)
         self.assertIn("page_size=1", self.server.requests[1][1])
         self.assertEqual((checks["litellm health"].ok, checks["litellm spend key"].ok), (True, True))
+
+    def test_the_network_checks_find_the_engine_when_none_is_given(self) -> None:
+        self.server.route("/health/liveliness", ok("I'm alive!"))
+        self.server.route("/spend/logs/v2", ok({"data": [], "total_pages": 1}))
+        run_checks(self.cfg, self.base, True)
+        self.assertEqual([r[0] for r in self.server.requests], ["/health/liveliness", "/spend/logs/v2"])
 
     def test_a_spend_key_without_permission_fails_that_check_only(self) -> None:
         self.server.route("/health/liveliness", ok("I'm alive!"))

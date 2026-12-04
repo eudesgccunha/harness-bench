@@ -13,11 +13,13 @@ import shutil
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench import execution
 from hbench import cli, report
 from hbench.core.convert import trials_from_rows
 from hbench.core.models import TrialResult
@@ -326,17 +328,31 @@ class SuiteCommandTests(unittest.TestCase):
         self.assertIn("No sandbox configured", out)
         self.assertNotIn("fizz/fizzbuzz", out)
 
+    def test_a_lost_container_does_not_stop_the_validation_of_the_other_tasks(self) -> None:
+        fixtures.write_fizzbuzz_suite(self.base, "second", "regression")
+
+        def check(cfg: Any, task: Any, base: Path, work_root: Path) -> Any:
+            engine = importlib.import_module("harness_bench")
+            lost = task["id"].startswith("fizz/")
+            return engine.TaskCheck(task["id"], untouched_passed=False, solution_passed=True, lost=lost)
+
+        argv = ["suite", "validate", "--run", "--allow-unsandboxed", str(self.suite), str(self.base / "suites/second")]
+        with mock.patch("harness_bench.validate_task_behavior", check):
+            out = self.call(*argv, code=1)
+        self.assertIn("fizz/fizzbuzz: container lost", out)
+        self.assertIn("second/fizzbuzz: ok", out)
+
     def test_validate_run_uses_the_sandbox_prefix_of_the_config(self) -> None:
         marker = self.base / "sandboxed.txt"
         self.cfg["sandbox"] = {"prefix": ["env", f"MARKER={marker}"]}
         calls: list[list[str]] = []
-        real_run_proc = importlib.import_module("harness_bench").run_proc
+        real_run_proc = execution.run_proc
 
         def spy(argv: list[str], *rest: Any) -> Any:
             calls.append(argv)
             return real_run_proc(argv, *rest)
 
-        with mock.patch("harness_bench.run_proc", spy):
+        with mock.patch.object(execution, "run_proc", spy):
             out = self.call("suite", "validate", "--run", "--config", self.write_config(), code=None)
         self.assertIn("fizz/fizzbuzz: ok", out)
         self.assertTrue(calls and all(c[:2] == ["env", f"MARKER={marker}"] for c in calls), calls)

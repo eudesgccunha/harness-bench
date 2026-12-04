@@ -19,10 +19,13 @@ from types import ModuleType
 from typing import Any
 
 from hbench import api, decide
+from hbench import config as configuration
 from hbench.calibration import calibrate, calibration_status, read_labels, write_calibration
 from hbench.core.models import RunInfo, TrialResult
 from hbench.core.schema import schema_document
 from hbench.doctor import run_checks
+from hbench.env import spend_key_vars
+from hbench.errors import ConfigError, exit_on_config_error
 from hbench.importers import ImportRequest, run_import
 from hbench.judge import JudgeError
 from hbench.profiles import apply_litellm_profile
@@ -31,6 +34,7 @@ from hbench.results import ResumeError, read_run
 from hbench.sinks.feed import SinkFeed
 from hbench.stats import DEFAULT_NOISE_MARGIN_PP
 from hbench.suites import Suite, SuiteError, load_suite, suite_label, suite_tasks
+from hbench.textsafe import redact
 
 MAX_SPEC_BYTES = 64 * 1024  # a spec is a few hundred bytes; a bigger input is not one
 
@@ -315,12 +319,13 @@ def _suite_validate(dirs: list[Path], cfg: dict[str, Any], base: Path, run: bool
     for path in dirs:
         try:
             suite = load_suite(path)
-            engine.validate_config({**cfg, "harnesses": cfg.get("harnesses", {}), "tasks": suite_tasks(suite)})
+            checked = {**cfg, "harnesses": cfg.get("harnesses", {}), "tasks": suite_tasks(suite)}
+            configuration.validate_and_warn(checked)
         except SuiteError as e:
             print(f"FAIL  {e}")
             ok = False
-        except SystemExit as e:  # `validate_config` exits with a message
-            print(f"FAIL  {path}: {e.code}")
+        except ConfigError as e:
+            print(f"FAIL  {path}: {e}")
             ok = False
         else:
             count = len(suite.tasks)
@@ -420,7 +425,6 @@ def _doctor(args: argparse.Namespace) -> None:
 
 def _export(args: argparse.Namespace) -> None:
     """`export`: send `run.json` and `trials.jsonl` of a finished or interrupted run to the sinks of the config."""
-    engine = _engine()
     cfg_path = Path(args.config).resolve()
     try:
         cfg: dict[str, Any] = json.loads(cfg_path.read_text())
@@ -434,11 +438,12 @@ def _export(args: argparse.Namespace) -> None:
     if run_dir.name != info.run_id:
         sys.exit(f"export: {run_dir} is not the directory of run {info.run_id}")
     # The trace file of the otlp sink lives in the run directory, wherever the config says output goes.
-    sinks = engine.make_sinks(dict(cfg, output_dir=str(run_dir.parent)), cfg_path.parent)
+    with exit_on_config_error():
+        sinks = configuration.make_sinks(dict(cfg, output_dir=str(run_dir.parent)), cfg_path.parent)
     if not sinks:
         sys.exit("export: the config has no sinks")
-    secrets = [os.environ.get(v, "") for v in engine.spend_key_vars(cfg)]
-    feed = SinkFeed(sinks, lambda message: print(engine.redact(message, secrets), file=sys.stderr))
+    secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
+    feed = SinkFeed(sinks, lambda message: print(redact(message, secrets), file=sys.stderr))
     feed.open(info)
     for trial in trials:
         feed.write(trial)

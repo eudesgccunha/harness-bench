@@ -131,6 +131,7 @@ Besides the cost and token columns, the main table of `summary.md` shows how sur
 
 | Column or section | Meaning |
 |---|---|
+| `Time (s)`, `p50 (s)`, `p95 (s)` | Mean, median and 95th percentile of the trial latency (nearest rank, so always a measured value). Trials with status `error` are left out. With fewer than 20 trials p95 is the slowest one. |
 | `Pass 95% CI` | Wilson score interval of the pass rate. |
 | `pass@k` | Chance that at least one of k runs of a task passes (capability), averaged over tasks. k is the smallest number of runs any task has for the pair, shown as `(k=3)`. With k = 1 it equals the pass rate. |
 | `pass^k` | Chance that all k runs pass (consistency), averaged over tasks. |
@@ -469,17 +470,13 @@ Usage:
 
 import argparse
 import contextlib
-import functools
 import hashlib
 import json
 import os
 import platform
-import re
 import secrets
 import shlex
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 import threading
@@ -487,8 +484,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -496,32 +493,35 @@ from typing import Any
 if sys.version_info < (3, 12):
     sys.exit("Python 3.12+ required")
 
-from hbench import cli, report  # noqa: E402
+from hbench import attempt, cli, config, execution, report, textsafe, workspace  # noqa: E402
 from hbench import runners as _runners  # noqa: E402
 from hbench.calibration import Calibration, read_calibration  # noqa: E402
 from hbench.core.convert import row_from_trial, trial_from_row_lenient, trials_from_rows  # noqa: E402
-from hbench.core.ids import new_run_id, sha256_json, trial_id  # noqa: E402
+from hbench.core.ids import new_run_id  # noqa: E402
 from hbench.core.models import INFRA_REASONS, GraderResult, RunInfo, Target, TerminationReason, TrialResult  # noqa: E402
 from hbench.termination import classify_agent  # noqa: E402
-from hbench.graders import GRADERS as GRADERS, Change, GradeContext, GradePlan, compose, grade_plan  # noqa: E402
+from hbench.graders import GRADERS as GRADERS, GradePlan, grade_plan  # noqa: E402
 from hbench.results import HEARTBEAT_FILE, Heartbeat, ResumeError, RunWriter, apply_gateway_costs  # noqa: E402
-from hbench.results import locked_append  # noqa: E402
+from hbench.results import locked_append, rewrite_locked  # noqa: E402
 from hbench.results import heartbeat_is_live, read_heartbeat, read_trials  # noqa: E402
 from hbench.runners import PARSERS as PARSERS, empty_usage as empty_usage, json_lines as json_lines  # noqa: E402
 from hbench.runners import num as num, runner_for  # noqa: E402
-from hbench.graders.base import LogStep, RunStep, discard_log  # noqa: E402
-from hbench.judge import GatewayJudge, Judge, JudgeError, JudgeVerdict, Rubric  # noqa: E402
-from hbench.net import NoRedirect, url_allowed  # noqa: E402
+from hbench.judge import GatewayJudge, Judge, JudgeError  # noqa: E402
+from hbench.net import NoRedirect, check_litellm_url  # noqa: E402
+from hbench.config import JUDGE_MAX_ARTIFACT_BYTES, JUDGE_TIMEOUT, check_cost_source, check_judge_section  # noqa: E402
+from hbench.config import config_hash, expand_suites, load_config_suites, report_options  # noqa: E402
+from hbench.config import suite_version_of, uses_judge, validate_and_warn  # noqa: E402
+from hbench.env import base_env, expand_env, require_env_ref, spend_key_vars  # noqa: E402
+from hbench.errors import ConfigError, exit_on_config_error  # noqa: E402
+from hbench.planning import Planned, planned_trial_id, planned_trials  # noqa: E402
 from hbench.plugins import PluginError, redactor_for  # noqa: E402
 from hbench.runners.base import HarnessRunner, ParseUsage, build_argv  # noqa: E402
-from hbench.sinks import sink_secret_vars, sinks_for  # noqa: E402
 from hbench.sinks.base import Sink  # noqa: E402
 from hbench.sinks.feed import SinkFeed  # noqa: E402
-from hbench.sandboxes import Sandbox, SandboxError, SandboxSession, sandbox_for  # noqa: E402
-from hbench.safe_copy import safe_copy_into  # noqa: E402
-from hbench.suites import SUITE_ONLY_KEYS, SUITE_PATH_KEYS, Suite, SuiteError, load_suite, suite_tasks  # noqa: E402
+from hbench.sandboxes import Sandbox, SandboxError  # noqa: E402
+from hbench.suites import SuiteError  # noqa: E402
 
-VERSION = "0.0.0"
+VERSION = "0.1.0rc1"
 
 # The parsers live in `hbench.runners`. They are re-exported under the legacy names.
 parse_claude: ParseUsage = _runners.parse_claude
@@ -533,10 +533,6 @@ parse_null: ParseUsage = _runners.parse_null
 
 
 # ---------------------------------------------------------------- helpers
-
-
-def expand_env(value: str) -> str:
-    return re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m.group(1), ""), value)
 
 
 # ---------------------------------------------------------------- cost
@@ -558,256 +554,19 @@ def computed_cost(u: Mapping[str, Any], price: Mapping[str, Any] | None) -> floa
 
 # ---------------------------------------------------------------- safety helpers
 
-# Environment the agent and the setup/test commands get. Everything else (cloud
-# credentials, tokens, SSH agent, the LiteLLM spend key) stays out unless a harness
-# names it explicitly in its "env" block.
-BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR")
-SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
-# Stale bytecode in a task source must not reach the workdir (a diff of the agent's work would show it).
-PYCACHE = shutil.ignore_patterns("__pycache__")
-
-
-def safe(s: object) -> str:
-    """Filesystem-safe fragment: no separators, no leading dots."""
-    return SAFE_NAME.sub("_", str(s)).lstrip(".") or "_"
-
-
-def env_var_names(value: str | None) -> set[str]:
-    return set(re.findall(r"\$\{(\w+)\}", value or ""))
-
-
-def base_env(cfg: Mapping[str, Any]) -> dict[str, str]:
-    env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
-    for k in cfg.get("env_passthrough", []):
-        if k in os.environ:
-            env[k] = os.environ[k]
-    for k in spend_key_vars(cfg):
-        env.pop(k, None)
-    return env
-
-
-def spend_key_vars(cfg: Mapping[str, Any]) -> set[str]:
-    """The environment variables that hold a gateway key (LiteLLM spend key, judge key, the header values of the sinks):
-    never given to an agent, always redacted."""
-    judge = cfg.get("judge")
-    judge_key = judge.get("api_key") if isinstance(judge, Mapping) else None
-    return (
-        env_var_names((cfg.get("litellm") or {}).get("api_key"))
-        | env_var_names(judge_key if isinstance(judge_key, str) else None)
-        | sink_secret_vars(cfg)
-    )
-
-
-def require_env_ref(value: object, name: str) -> None:
-    """Exits unless `value` is exactly one `${VAR}` reference. A key written into the config is not in the
-    environment, so the redaction of logs and the filter of the agent's environment would never know it."""
-    if not isinstance(value, str) or not re.fullmatch(r"\$\{\w+\}", value):
-        sys.exit(
-            f"{name} must name an environment variable, written exactly ${{VAR}}; "
-            "a key written in the config is never redacted"
-        )
-
-
-def redact(text: str, secrets: Iterable[str]) -> str:
-    for s in secrets:
-        if s and len(s) >= 8:
-            text = text.replace(s, "***REDACTED***")
-    return text
-
-
-def check_cost_source(name: str) -> None:
-    if name not in report.COST_SOURCES:
-        sys.exit(f"invalid cost_source {name!r}: use one of {', '.join(report.COST_SOURCES)}")
-
-
-def report_options(cfg: Mapping[str, Any]) -> tuple[float, float]:
-    """`(recommend_within_pp, target_ci_width)` from the config, validated; exits with a message naming the key."""
-    pp = cfg.get("recommend_within_pp", 5)
-    width = cfg.get("target_ci_width", 0.2)
-    if isinstance(pp, bool) or not isinstance(pp, int | float) or not 0 <= pp <= 100:
-        sys.exit(f"invalid recommend_within_pp {pp!r}: use a number from 0 to 100")
-    if isinstance(width, bool) or not isinstance(width, int | float) or not 0 < width <= 1:
-        sys.exit(f"invalid target_ci_width {width!r}: use a number above 0 and up to 1")
-    return pp, width
-
-
-def load_config_suites(cfg: Mapping[str, Any], base: Path) -> list[Suite]:
-    """The suites listed in the config's `suites` key (directories relative to the config).
-    Raises `SuiteError` naming the entry and the problem."""
-    entries = cfg.get("suites", [])
-    if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
-        raise SuiteError("suites must be a list of suite directories")
-    loaded = []
-    for entry in entries:
-        try:
-            loaded.append(load_suite(base / entry))
-        except SuiteError as e:
-            raise SuiteError(f"suite {entry}: {e}") from e
-    return loaded
-
-
-def check_config_tasks(cfg: Mapping[str, Any]) -> None:
-    """Exits when a config task carries a key only a suite task has: the engine reads `suite` to tell suite tasks
-    (someone else's data, with a narrower git policy) from the user's own, so a config task must not set it."""
-    for task in cfg.get("tasks", []):
-        reserved = sorted(SUITE_ONLY_KEYS & task.keys())
-        if reserved:
-            sys.exit(f"task {task.get('id')!r}: key(s) {', '.join(reserved)} are reserved for suite tasks; remove them")
-
-
-def expand_suites(cfg: Mapping[str, Any], base: Path) -> Mapping[str, Any]:
-    """`cfg` with the tasks of its suites appended to `tasks`. A config without `suites` is returned as it is.
-    A task id used twice (two suites of one name, or a config task with the id of a suite task) exits naming both."""
-    check_config_tasks(cfg)
-    try:
-        suites = load_config_suites(cfg, base)
-    except SuiteError as e:
-        sys.exit(str(e))
-    if not suites:
-        return cfg
-    tasks = list(cfg.get("tasks", []))
-    origin = {task["id"]: "config tasks" for task in tasks}
-    for suite in suites:
-        for task in suite_tasks(suite):
-            if task["id"] in origin:
-                sys.exit(f"duplicate task id {task['id']!r}: defined in {origin[task['id']]} and in suite {suite.path}")
-            origin[task["id"]] = f"suite {suite.path}"
-            tasks.append(task)
-    return {**cfg, "tasks": tasks}
-
-
-def valid_task_id(task: Mapping[str, Any]) -> bool:
-    """A config task id is one safe name. A suite task id is `<suite>/<task>`, each part a safe name."""
-    task_id = str(task["id"])
-    parts = task_id.split("/") if "suite" in task else [task_id]
-    if "suite" in task and (len(parts) != 2 or not all(parts)):
-        return False
-    return not any(SAFE_NAME.search(part) or part.startswith(".") for part in parts)
-
-
-JUDGE_KEYS = frozenset({"base_url", "api_key", "model", "timeout", "max_artifact_bytes", "calibration", "redactor"})
-JUDGE_TIMEOUT = 120
-JUDGE_MAX_ARTIFACT_BYTES = 200_000
 MAX_JUDGE_REPLY_BYTES = 1_000_000
-MAX_GRADER_LOG_CHARS = 100_000  # one write of a grader log, after redaction
-
-
-def uses_judge(cfg: Mapping[str, Any]) -> bool:
-    """Whether a task of `cfg` has an `llm_rubric` grader, the only reason the engine ever calls the judge."""
-    return any(
-        isinstance(grader, Mapping) and grader.get("type") == "llm_rubric"
-        for task in cfg.get("tasks", [])
-        for grader in (task.get("graders") if isinstance(task.get("graders"), list) else [])
-    )
-
-
-def _judge_text(section: Mapping[str, Any], key: str) -> str:
-    """The required string `judge.<key>` with its `${VAR}` references expanded, which must not be empty."""
-    value = section.get(key)
-    if not isinstance(value, str) or not value:
-        sys.exit(f"judge.{key} must be a non-empty string")
-    expanded = expand_env(value)
-    if not expanded:
-        names = ", ".join(sorted(env_var_names(value))) or "the value"
-        sys.exit(f"judge.{key} is empty: set the environment variable {names}")
-    return expanded
-
-
-def validate_judge(cfg: Mapping[str, Any]) -> None:
-    """`check_judge_section`, but only for a config with an `llm_rubric` task: without one the engine never reads
-    the section."""
-    if uses_judge(cfg):
-        check_judge_section(cfg)
-
-
-def check_judge_section(cfg: Mapping[str, Any]) -> None:
-    """Exits unless the `judge` section of `cfg` is complete and its URL passes the rule of `check_litellm_url`."""
-    section = cfg.get("judge")
-    if not isinstance(section, Mapping):
-        sys.exit(
-            "the config needs a 'judge' object with base_url, api_key and model (llm_rubric and judge calibrate use it)"
-        )
-    unknown = sorted(set(section) - JUDGE_KEYS)
-    if unknown:
-        sys.exit(f"judge: unknown key(s) {', '.join(unknown)}")
-    check_litellm_url(_judge_text(section, "base_url"), "judge.base_url")
-    require_env_ref(section.get("api_key"), "judge.api_key")
-    _judge_text(section, "api_key")
-    if not isinstance(section.get("model"), str) or not section["model"]:
-        sys.exit("judge.model must be a non-empty string")
-    timeout = section.get("timeout", JUDGE_TIMEOUT)
-    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
-        sys.exit(f"judge.timeout must be a number of seconds above 0, got {timeout!r}")
-    limit = section.get("max_artifact_bytes", JUDGE_MAX_ARTIFACT_BYTES)
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        sys.exit(f"judge.max_artifact_bytes must be a whole number above 0, got {limit!r}")
-    for key in ("calibration", "redactor"):
-        if key in section and (not isinstance(section[key], str) or not section[key]):
-            sys.exit(f"judge.{key} must be a non-empty string")
-
-
-def validate_config(cfg: Mapping[str, Any]) -> None:
-    check_cost_source(cfg.get("cost_source", "auto"))
-    if cfg.get("litellm"):
-        require_env_ref(cfg["litellm"].get("api_key"), "litellm.api_key")
-    report_options(cfg)
-    file_names: dict[str, str] = {}
-    for task in cfg["tasks"]:
-        if not valid_task_id(task):
-            sys.exit(f"invalid task id {task['id']!r}: use only letters, digits, _ . - (no leading dot)")
-        if file_names.setdefault(safe(task["id"]), task["id"]) != task["id"]:
-            sys.exit(f"task ids {file_names[safe(task['id'])]!r} and {task['id']!r} would share the same file names")
-        for field in ("repo", "ref"):
-            if str(task.get(field, "")).startswith("-"):
-                sys.exit(f"task {task['id']}: {field} must not start with '-'")
-        for p in task.get("protected_paths", []):
-            if Path(p).is_absolute() or ".." in Path(p).parts:
-                sys.exit(f"task {task['id']}: protected path {p!r} must be relative, without '..'")
-        try:
-            grade_plan(task)
-        except ValueError as e:
-            sys.exit(f"task {task['id']}: {e}")
-        if (
-            task.get("hidden_tests")
-            and "graders" in task
-            and not any(g.get("type") == "hidden_tests" for g in task["graders"])
-        ):
-            print(
-                f"warning: task {task['id']} sets 'hidden_tests' but its graders have no hidden_tests grader: ignored"
-            )
-    for name, harness in cfg["harnesses"].items():
-        if SAFE_NAME.search(name):
-            sys.exit(f"invalid harness name {name!r}")
-        try:
-            runner_for(harness)
-        except ValueError as e:
-            sys.exit(f"harness {name}: {e}")
-    validate_judge(cfg)
-    make_sandbox(cfg)  # exits with a message for a bad `sandbox` section (a tag instead of a digest, bad limits)
-    make_sinks(cfg, Path())  # likewise for `sinks`; building a sink does no I/O, so the base only matters to `run`
-    leaked = spend_key_vars(cfg) & (
-        set(cfg.get("env_passthrough", []))
-        | {v for h in cfg["harnesses"].values() for val in h.get("env", {}).values() for v in env_var_names(val)}
-    )
-    if leaked:
-        sys.exit(f"LiteLLM spend key {sorted(leaked)} must not be passed to agents")
 
 
 def make_sandbox(cfg: Mapping[str, Any]) -> Sandbox:
-    """The sandbox of the config (ADR 0010); exits with a message when its section is invalid. Its helper commands
-    (`docker rm`) go through `run_proc` with the env allowlist, like every other command."""
-    try:
-        return sandbox_for(cfg, run_proc, base_env(cfg))
-    except ValueError as e:  # SandboxError and PluginError
-        sys.exit(f"sandbox: {e}")
+    """The sandbox of the config (ADR 0010); exits with a message when its section is invalid."""
+    with exit_on_config_error():
+        return config.make_sandbox(cfg)
 
 
 def make_sinks(cfg: Mapping[str, Any], base: Path) -> list[Sink]:
     """The sinks of the config (ADR 0011); exits with a message when a `sinks` entry is invalid."""
-    try:
-        return sinks_for(cfg, base)
-    except ValueError as e:  # SinkError and PluginError
-        sys.exit(f"sinks: {e}")
+    with exit_on_config_error():
+        return config.make_sinks(cfg, base)
 
 
 def is_sandboxed(cfg: Mapping[str, Any]) -> bool:
@@ -825,382 +584,7 @@ def require_sandbox(cfg: Mapping[str, Any], allow_unsandboxed: bool) -> None:
         )
 
 
-def rmtree_inside(path: Path | str, root: Path | str) -> None:
-    path, root = Path(path).resolve(), Path(root).resolve()
-    if path == root or not path.is_relative_to(root):
-        raise RuntimeError(f"refusing to delete {path}: outside {root}")
-    shutil.rmtree(path, ignore_errors=True)
-
-
-def wrap(session: SandboxSession, argv: list[str], env_file: Path) -> list[str]:
-    """The command that runs `argv` in the trial's sandbox. Every command that executes agent or task code goes
-    through here."""
-    return session.argv(argv, env_file)
-
-
-# Host-specific values that would break a container (host PATH, home, user, temp dir).
-# The sandbox image provides its own.
-HOST_ONLY_ENV = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR"}
-
-
-def write_env_file(env: Mapping[str, str], path: Path) -> None:
-    """Docker --env-file format; 0600; deleted after the run."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        for k, v in env.items():
-            if k not in HOST_ONLY_ENV and "\n" not in v:
-                f.write(f"{k}={v}\n")
-
-
 # ---------------------------------------------------------------- run
-
-
-def _kill_group(pgid: int) -> None:
-    """SIGKILL every process of the group. Its leader has not been reaped, so the group exists even if every
-    process in it has ended (a zombie leader is still a member)."""
-    os.killpg(pgid, signal.SIGKILL)
-
-
-def _wait_unreaped(pid: int, timeout: float) -> bool:
-    """Wait until the child `pid` has exited, without reaping it (`WNOWAIT`), so that its process group id stays
-    reserved until the caller has killed the group. False when `timeout` seconds pass first."""
-    deadline = time.monotonic() + timeout
-    while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.01)
-    return True
-
-
-def run_proc(argv: list[str], cwd: Path | None, env: Mapping[str, str], timeout: float) -> tuple[int, bool, str, str]:
-    """Run argv without a shell; return (rc, timed_out, stdout, stderr).
-
-    The command is the leader of its own session, and its whole process group is killed when it ends or times out, so
-    nothing the agent forked into the background survives into grading (ADR 0010). Output goes to private temp files,
-    not pipes: a background child that still holds stdout cannot keep this call waiting. A process that leaves the
-    group with `setsid` is out of reach; only a container (`end_step`) stops that."""
-    with (
-        tempfile.TemporaryFile("w+", errors="replace") as out_file,
-        tempfile.TemporaryFile("w+", errors="replace") as err_file,
-    ):
-        proc = subprocess.Popen(
-            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out_file, stderr=err_file, start_new_session=True
-        )
-        try:
-            timed_out = not _wait_unreaped(proc.pid, timeout)
-        finally:
-            # The leader is not reaped yet, so its pid cannot name another process group: kill, then reap. The group
-            # can be gone only if `waitid` failed because someone else reaped the leader; that error must not be
-            # replaced by a lookup error.
-            with contextlib.suppress(ProcessLookupError):
-                _kill_group(proc.pid)
-            status = proc.wait()
-        rc = -1 if timed_out else status
-        out_file.seek(0)
-        err_file.seek(0)
-        return rc, timed_out, out_file.read(), err_file.read()
-
-
-def git_bin() -> str:
-    """Absolute path of the git executable; exits with a clear message when it is missing."""
-    return shutil.which("git") or sys.exit("git not found on PATH")
-
-
-# `GIT_ALLOW_PROTOCOL` of the clone of a task repo (defense in depth, behind the suite loader). A config task is the
-# user's own and may use any transport; a suite task is someone else's data and may only use `https`, so a suite can
-# never clone a private local repo (`file`) or use the user's SSH keys (`ssh`).
-CONFIG_GIT_PROTOCOLS = "https:ssh:file"
-SUITE_GIT_PROTOCOLS = "https"
-LOCAL_GIT_PROTOCOLS = "file"  # the clone from our own cache into the workdir
-
-
-def git(*args: str, cwd: Path | None = None, protocols: str = CONFIG_GIT_PROTOCOLS) -> None:
-    """Run git with only the transports in `protocols` allowed (`GIT_ALLOW_PROTOCOL`, so `ext::` is off too)."""
-    env = {**os.environ, "GIT_ALLOW_PROTOCOL": protocols}
-    subprocess.run(
-        [git_bin(), *args], cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True
-    )
-
-
-def is_git_source(src: str) -> bool:
-    return src.endswith(".git") or "://" in src or src.startswith("git@") or (Path(src) / ".git").exists()
-
-
-def prepare_workdir(task: Mapping[str, Any], base: Path, workdir: Path) -> None:
-    """Fresh copy of the task repo, without git history.
-
-    History is dropped on purpose: a clone at a pre-fix ref still holds the fix commit,
-    and the origin remote would point back into this repo."""
-    src = task["repo"]
-    if not re.match(r"^(\w+://|git@)", src) and not Path(src).is_absolute():
-        src = str((base / src).resolve())
-    if is_git_source(src):
-        cache = base / ".cache" / safe(task["id"])
-        if not cache.exists():
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            allowed = SUITE_GIT_PROTOCOLS if "suite" in task else CONFIG_GIT_PROTOCOLS
-            git("clone", "--quiet", "--", src, str(cache), protocols=allowed)
-        git("clone", "--quiet", "--local", "--", str(cache), str(workdir), protocols=LOCAL_GIT_PROTOCOLS)
-        if task.get("ref"):
-            git("-C", str(workdir), "checkout", "--quiet", "--detach", task["ref"])
-        shutil.rmtree(workdir / ".git")
-    else:
-        shutil.copytree(src, workdir, symlinks=True, ignore=PYCACHE)
-
-
-# Options of every git call on the agent's workdir, so nothing the agent leaves there can steer or hide the diff:
-# no replace refs, no ignore rules from any config, no fsmonitor, no hooks, no untracked cache.
-# Defense in depth: the baseline git dir is outside the workdir and its config is ours, so most of these are
-# already inert. They stay on because each one closes a way to hide a change or run a command on the host if the
-# first line of defense ever fails (a git dir moved into the workdir, a config written next to it, a new git default).
-GIT_HARDENING = (
-    "--no-replace-objects",
-    "-c",
-    "core.excludesFile=/dev/null",
-    "-c",
-    "core.attributesFile=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.untrackedCache=false",
-)
-
-
-# Attributes the diff must not see. `info/attributes` in the baseline git dir has the highest precedence, so with this
-# line no `.gitattributes` in the workdir can change how a file is added or counted: `working-tree-encoding` would
-# make `git add` fail, `-diff` or `binary` would turn counts into `-`, `text`/`eol`/`ident`/`filter` would rewrite
-# the content. It works on every git version. Real binary detection (NUL bytes) is not affected.
-INFO_ATTRIBUTES = "* !text !eol !crlf !working-tree-encoding !filter !ident !diff !merge !export-subst\n"
-# The empty tree: with `--attr-source` git also ignores the workdir's `.gitattributes` (git 2.40 or newer).
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-MIN_GIT_FOR_ATTR_SOURCE = (2, 40)
-
-
-class GitError(Exception):
-    """A git call the diff depends on failed. Callers fail closed."""
-
-
-@functools.cache
-def git_version() -> tuple[int, int]:
-    """`(major, minor)` of the git on PATH."""
-    out = subprocess.run([git_bin(), "--version"], capture_output=True, text=True, check=True).stdout
-    match = re.search(r"(\d+)\.(\d+)", out)
-    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
-
-
-def git_env(index_file: Path | str | None = None) -> dict[str, str]:
-    """Environment for the hardened git: PATH only, no user or system config, no inherited GIT_* variable.
-    `index_file` is the one thing added: a throwaway index for a diff."""
-    return {
-        "PATH": os.environ.get("PATH", os.defpath),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_ATTR_NOSYSTEM": "1",
-        **({"GIT_INDEX_FILE": str(index_file)} if index_file else {}),
-    }
-
-
-def hardened_git(
-    git_dir: Path,
-    work_tree: Path,
-    *args: str,
-    check: bool = False,
-    timeout: float = 300,
-    index_file: Path | str | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run git against the baseline `git_dir` (outside the workdir) and the agent's `work_tree`.
-
-    The workdir's own `.git` (config, `info/exclude`, index flags, replace refs) is never read: the agent controls
-    it, and its config could run commands on the host (`core.fsmonitor`, `filter.*`, `diff.*.textconv`). Its
-    `.gitattributes` files are ignored too (`info/attributes` of the git dir, see `make_baseline`)."""
-    # Defense in depth: `info/attributes` already outranks the workdir's `.gitattributes`. On git 2.40 or newer
-    # `--attr-source` with the empty tree adds a second layer, in case that file is ever missing or changed.
-    attr_source = [f"--attr-source={EMPTY_TREE}"] if git_version() >= MIN_GIT_FOR_ATTR_SOURCE else []
-    return subprocess.run(
-        [
-            git_bin(),
-            f"--git-dir={git_dir}",
-            f"--work-tree={work_tree}",
-            *attr_source,
-            *GIT_HARDENING,
-            *args,
-        ],
-        cwd=work_tree,
-        env=git_env(index_file),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=check,
-        timeout=timeout,
-    )
-
-
-@dataclass(frozen=True)
-class Baseline:
-    """The state the agent starts from: a git dir outside the workdir, the workdir and the baseline commit."""
-
-    git_dir: Path
-    workdir: Path
-    sha: str
-
-
-def write_info_attributes(git_dir: Path | str) -> None:
-    """Write `INFO_ATTRIBUTES` to `<git_dir>/info/attributes`, before the first `git add`."""
-    info = Path(git_dir) / "info"
-    info.mkdir(parents=True, exist_ok=True)
-    (info / "attributes").write_text(INFO_ATTRIBUTES)
-
-
-def make_baseline(workdir: Path, git_dir: Path) -> Baseline:
-    """Single commit with the state the agent starts from (after setup), in a git dir outside the workdir.
-    Ignore rules do not apply, so files a `.gitignore` lists are part of the baseline too."""
-    ident = ["-c", "user.name=harness-bench", "-c", "user.email=bench@localhost", "-c", "commit.gpgsign=false"]
-    hardened_git(git_dir, workdir, "init", "--quiet", "-b", "main", check=True)
-    try:
-        write_info_attributes(git_dir)
-    except OSError:
-        pass  # `staged_diff` checks the file before every diff and fails closed when it is missing
-    hardened_git(git_dir, workdir, "add", "-A", "--force", check=True)
-    hardened_git(git_dir, workdir, *ident, "commit", "--quiet", "--allow-empty", "-m", "baseline", check=True)
-    sha = hardened_git(git_dir, workdir, "rev-parse", "HEAD", check=True).stdout.strip()
-    return Baseline(git_dir=Path(git_dir), workdir=Path(workdir), sha=sha)
-
-
-def _remove(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    elif path.exists() or path.is_symlink():
-        path.unlink()
-
-
-def snapshot_protected(task: Mapping[str, Any], workdir: Path, snap: Path) -> None:
-    """Copy protected paths out of the workdir before the agent runs. The snapshot lives
-    outside the workdir, so moving git refs or deleting .git cannot alter it."""
-    for rel in task.get("protected_paths", []):
-        src, dst = workdir / rel, snap / rel
-        if src.is_dir() and not src.is_symlink():
-            shutil.copytree(src, dst, symlinks=True)
-        elif src.exists() or src.is_symlink():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst, follow_symlinks=False)
-
-
-def restore_protected(task: Mapping[str, Any], workdir: Path, snap: Path) -> None:
-    """Undo agent edits to test infrastructure: put back the snapshot of each protected
-    path and delete anything the agent added there."""
-    for rel in task.get("protected_paths", []):
-        target, saved = workdir / rel, snap / rel
-        _remove(target)
-        if saved.is_dir() and not saved.is_symlink():
-            shutil.copytree(saved, target, symlinks=True)
-        elif saved.exists() or saved.is_symlink():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(saved, target, follow_symlinks=False)
-
-
-def staged_diff(baseline: Baseline, *flags: str) -> subprocess.CompletedProcess[str]:
-    """`git diff --cached` of everything in the workdir (new files and ignored files included) against baseline.
-
-    Every call builds a fresh index from the baseline commit, so flags kept in a stored index (`skip-worktree`,
-    `assume-unchanged`) have no effect. Raises `GitError` when git cannot read the baseline or add the workdir:
-    a diff without those files would compare the baseline with itself and show no change at all."""
-    try:
-        attributes_ok = (baseline.git_dir / "info" / "attributes").read_text() == INFO_ATTRIBUTES
-    except OSError:
-        attributes_ok = False
-    if not attributes_ok:
-        raise GitError("git diff failed: info/attributes of the baseline git dir is missing or changed")
-    with tempfile.TemporaryDirectory(prefix="harness-bench-index-") as tmp:
-        index = Path(tmp) / "index"
-        git_dir, workdir = baseline.git_dir, baseline.workdir
-        # Defense in depth: `add` into the fresh index would do, this also checks that the baseline sha exists.
-        read = hardened_git(git_dir, workdir, "read-tree", baseline.sha, index_file=index)
-        if read.returncode != 0:
-            raise GitError(f"git diff failed: {read.stderr.strip()}")
-        added = hardened_git(git_dir, workdir, "add", "-A", "--force", index_file=index)
-        if added.returncode != 0:
-            raise GitError(f"git add failed: {added.stderr.strip()}")
-        # Defense in depth: the config is ours, so no external diff or textconv is set; these refuse one anyway.
-        return hardened_git(
-            git_dir,
-            workdir,
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            *flags,
-            baseline.sha,
-            index_file=index,
-        )
-
-
-def nested_git_entries(workdir: Path) -> list[str]:
-    """Paths (relative to the workdir) of every `.git` file, directory or link inside it. After the agent ran there
-    should be none: `git add` would treat such a directory as a repository and hide what it holds."""
-    found = []
-    for dirpath, dirnames, filenames in os.walk(workdir):
-        found += [str((Path(dirpath) / n).relative_to(workdir)) for n in (*dirnames, *filenames) if n == ".git"]
-        dirnames[:] = [d for d in dirnames if d != ".git"]
-    return sorted(found)
-
-
-def save_diff(baseline: Baseline, path: Path, limit: int = 2_000_000, secrets: Iterable[str] = ()) -> None:
-    """Everything the agent changed vs baseline, including new files (for audit). A diff that cannot be built is
-    reported in the file (stderr redacted with `secrets`), never left empty."""
-    nested = nested_git_entries(baseline.workdir)
-    note = (
-        f"nested .git: {', '.join(nested)} (changes inside them are not shown; counted as unknown)\n" if nested else ""
-    )
-    try:
-        p = staged_diff(baseline, "--stat", "--patch")
-        text = p.stdout if p.returncode == 0 else f"git diff failed:\n{p.stderr}"
-    except (GitError, subprocess.SubprocessError, OSError) as e:
-        text = f"{e}" if isinstance(e, GitError) else f"git diff failed: {e}"
-    text = redact(note + text, secrets)
-    path.write_text(text[:limit] + ("\n[truncated]" if len(text) > limit else ""))
-
-
-# A path outside the workdir: `diff_constraints` treats it as forbidden, so an unreadable diff fails closed.
-UNKNOWN_CHANGES = (Change(path="../unknown-changes", added=0, deleted=0),)
-
-
-# What a binary file counts as: more than any `max_changed_lines`. Git prints `-` for it and gives no line count, so
-# fail closed; counting it as 0 would let the agent dodge the limit with a blob.
-BINARY_LINES = 10**9
-
-
-def parse_numstat(text: str) -> tuple[Change, ...]:
-    """Changes from `git diff --numstat -z --no-renames` output. A binary file (`-`) counts as `BINARY_LINES`."""
-    changes = []
-    for record in text.split("\0"):
-        if not record:
-            continue
-        added, deleted, path = record.split("\t", 2)
-        # A binary file prints `-\t-`: `deleted` stays 0 and `added` carries the whole (huge) count.
-        changes.append(
-            Change(
-                path=path,
-                added=int(added) if added.isdigit() else BINARY_LINES,
-                deleted=int(deleted) if deleted.isdigit() else 0,
-            )
-        )
-    return tuple(changes)
-
-
-def collect_changes(baseline: Baseline) -> tuple[Change, ...]:
-    """What the agent changed vs baseline as `Change`s (renames show as a delete and an add), for the graders.
-    Fails closed with `UNKNOWN_CHANGES` when the diff is unreadable (git cannot add a file, git is too old) or the
-    agent left a `.git` in the workdir."""
-    if nested_git_entries(baseline.workdir):
-        return UNKNOWN_CHANGES
-    try:
-        p = staged_diff(baseline, "--numstat", "-z", "--no-renames")
-        return parse_numstat(p.stdout) if p.returncode == 0 else UNKNOWN_CHANGES
-    except (GitError, subprocess.SubprocessError, OSError, ValueError):
-        return UNKNOWN_CHANGES
 
 
 def build_cmd(template: list[str], model: str, prompt: str) -> list[str]:
@@ -1255,182 +639,6 @@ def holds_token(directory: Path, token: object) -> bool:
         return False
 
 
-def run_step(
-    session: SandboxSession,
-    command: str,
-    env: Mapping[str, str],
-    timeout: float,
-    log_path: Path,
-    workdir: Path,
-    env_file: Path,
-    secrets: Iterable[str],
-    lost: list[str] | None = None,
-) -> tuple[int, bool, str, str]:
-    """Run a setup or grader command in the sandbox wrapper and write its redacted log (stdout, then stderr).
-    Returns `(rc, timed_out, stdout, stderr)`, both redacted and kept apart: a score is only read from stdout.
-    When the sandbox cannot end the step (its container is not shown to be gone), the reason goes to `lost`; without
-    a `lost` list it raises `SandboxError`."""
-    write_env_file(env, env_file)
-    try:
-        rc, to, out, err = run_proc(wrap(session, ["sh", "-c", command], env_file), workdir, env, timeout)
-    finally:
-        env_file.unlink(missing_ok=True)
-        end_step_or_record(session, lost)
-    out, err = redact(out, secrets), redact(err, secrets)
-    log_path.write_text(out + "\n--- stderr ---\n" + err)
-    return rc, to, out, err
-
-
-def end_step_or_record(session: SandboxSession, lost: list[str] | None) -> None:
-    """End the step of the session. A failure (a container that cannot be shown to be gone) is recorded in `lost`
-    and printed, so the engine can fail the trial closed; without a `lost` list it is raised."""
-    try:
-        session.end_step()
-    except SandboxError as e:
-        if lost is None:
-            raise
-        print(f"warning: {e}")
-        lost.append(str(e))
-
-
-def destroy_or_warn(session: SandboxSession, what: str) -> None:
-    """Destroy the session at the end of a trial. The verdict is already decided, so a container that cannot be
-    removed is a warning."""
-    try:
-        session.destroy()
-    except SandboxError as e:
-        print(f"warning: could not remove the sandbox of {what}: {e}")
-
-
-def step_runner(
-    session: SandboxSession,
-    logs_dir: Path,
-    tag: str,
-    workdir: Path,
-    env_file: Path,
-    secrets: Iterable[str],
-    env: Mapping[str, str],
-    lost: list[str] | None = None,
-) -> Callable[[str], RunStep]:
-    """`run_for(prefix)` for `grade_trial`: a `RunStep` that goes through `run_step` (sandbox wrapper, env allowlist,
-    redacted log named `<tag>.<prefix><log name>.log` in `logs_dir`)."""
-    secret_list = list(secrets)
-
-    def run_for(prefix: str) -> RunStep:
-        def run(command: str, timeout: int, log_name: str) -> tuple[int, bool, str, str]:
-            log = logs_dir / f"{tag}.{prefix}{safe(log_name)}.log"
-            return run_step(session, command, env, timeout, log, workdir, env_file, secret_list, lost)
-
-        return run
-
-    return run_for
-
-
-def grader_logger(logs_dir: Path, tag: str, secrets: Iterable[str]) -> Callable[[str], LogStep]:
-    """`log_for(stem)` for `grade_trial`: a `LogStep` that appends redacted text to `<tag>.<stem>.log` in `logs_dir`.
-    The file starts empty for each trial. This is the only place a judge's `reason` is ever written."""
-    secret_list = list(secrets)
-
-    def log_for(stem: str) -> LogStep:
-        path = logs_dir / f"{tag}.{safe(stem)}.log"
-        path.unlink(missing_ok=True)
-
-        def log(text: str) -> None:
-            clean = redact(text, secret_list)  # redact the whole text first, then cut: no secret is cut in half
-            if len(clean) > MAX_GRADER_LOG_CHARS:
-                clean = clean[:MAX_GRADER_LOG_CHARS] + "\n[log cut]\n"
-            with path.open("a") as f:
-                f.write(clean)
-
-        return log
-
-    return log_for
-
-
-def note_judge_failure(infra: list[TerminationReason]) -> None:
-    if TerminationReason.GRADER_ERROR not in infra:
-        infra.append(TerminationReason.GRADER_ERROR)
-
-
-class _JudgeWatch:
-    """A judge that reports its `JudgeError`s to `infra`, also when the grader that asked handles them itself."""
-
-    def __init__(self, judge: Judge, infra: list[TerminationReason]) -> None:
-        self.model = judge.model
-        self._judge = judge
-        self._infra = infra
-
-    def score(self, rubric: Rubric, artifact: str) -> JudgeVerdict:
-        try:
-            return self._judge.score(rubric, artifact)
-        except JudgeError:
-            note_judge_failure(self._infra)
-            raise
-
-
-def grade_trial(
-    plan: GradePlan,
-    task: Mapping[str, Any],
-    base: Path,
-    workdir: Path,
-    changes: tuple[Change, ...],
-    run_for: Callable[[str], RunStep],
-    judge: Judge | None = None,
-    log_for: Callable[[str], LogStep] | None = None,
-    infra: list[TerminationReason] | None = None,
-) -> tuple[bool, list[GraderResult]]:
-    """Run the task's graders over the finished workdir and compose them: `(passed, results)`.
-
-    `run_for(prefix)` gives a grader its `run`: the engine's `run_step`, with log names starting at `prefix`.
-    `log_for(stem)` gives it a redacted log file (none: the text is dropped) and `judge` the LLM judge of the run.
-    A grader that raises fails (only its exception type is printed, since the message may hold agent output).
-    When the judge fails (`JudgeError`, also the one a grader handles itself) and `infra` is given, `GRADER_ERROR` is
-    appended to it: the grader is still counted as failed, but the trial is the infrastructure's, not the agent's."""
-    results = []
-    if infra is not None and judge is not None:
-        judge = _JudgeWatch(judge, infra)
-    for index, grader in enumerate(plan.graders):
-        prefix = "" if grader.name == "hidden_tests" else f"grader-{index}-"
-        ctx = GradeContext(
-            workdir=workdir,
-            task=task,
-            base=base,
-            changes=changes,
-            run=run_for(prefix),
-            log=log_for(f"grader-{index}-{grader.name}") if log_for else discard_log,
-            judge=judge,
-        )
-        try:
-            results.append(grader.grade(ctx))
-        except Exception as e:
-            if infra is not None and isinstance(e, JudgeError):
-                note_judge_failure(infra)
-            print(f"warning: grader {grader.name} failed with {type(e).__name__}; counted as failed")
-            results.append(GraderResult(grader=grader.name, grader_version=grader.version, passed=False, score=0.0))
-    passed, _ = compose(results, plan.mode, plan.weights, plan.threshold)
-    return passed, results
-
-
-def stable_task(task: Mapping[str, Any]) -> dict[str, Any]:
-    """`task` as it enters the hash of a run. A suite task's directories are relative to its suite directory, so the
-    hash does not depend on the checkout path. A git URL stays as it is."""
-    if "suite" not in task:
-        return dict(task)
-    root = Path(task["suite_dir"])
-    stable = {k: v for k, v in task.items() if k != "suite_dir"}
-    for key in SUITE_PATH_KEYS:
-        if key in stable and Path(stable[key]).is_relative_to(root):
-            stable[key] = Path(stable[key]).relative_to(root).as_posix()
-    return stable
-
-
-def suite_version_of(tasks: Sequence[Mapping[str, Any]]) -> str:
-    """What `RunInfo.suite_version` records: the hash of the tasks, led by `name@version,...` when suites ran."""
-    labels = list(dict.fromkeys(t["suite_label"] for t in tasks if "suite" in t))
-    digest = sha256_json([stable_task(t) for t in tasks])[:12]
-    return f"{','.join(labels)}+{digest}" if labels else digest
-
-
 @dataclass(frozen=True)
 class TaskCheck:
     """Behavioral check of a suite task: the graders must fail on the untouched repo and pass with the solution."""
@@ -1438,13 +646,17 @@ class TaskCheck:
     task_id: str
     untouched_passed: bool
     solution_passed: bool
+    lost: bool = False
+    """A container could not be shown to be gone, so the passes prove nothing."""
 
     @property
     def ok(self) -> bool:
-        return not self.untouched_passed and self.solution_passed
+        return not self.lost and not self.untouched_passed and self.solution_passed
 
     @property
     def status(self) -> str:
+        if self.lost:
+            return "container lost"
         problems = [
             *(["trivially passing"] if self.untouched_passed else []),
             *([] if self.solution_passed else ["solution fails"]),
@@ -1460,39 +672,37 @@ def run_task_attempt(
     git_root: Path,
     tag: str,
     solution: Path | None,
+    lost: list[str],
 ) -> bool:
-    """One trial of `task` the way `run` does it (workdir, setup, baseline, protected paths, graders), with the files
-    of `solution` copied over the repo in place of an agent. Whether the graders passed."""
+    """One attempt at `task` the way `run` makes it, with the files of `solution` copied over the repo in place of an
+    agent. Whether the graders passed. A container that cannot be shown to be gone is recorded in `lost` and the
+    attempt fails; a sandbox that cannot be created is raised."""
     logs_dir = work_root / "logs"
     logs_dir.mkdir(exist_ok=True)
-    workdir = work_root / tag
-    rmtree_inside(workdir, work_root)  # a leftover of a crashed validation
-    prepare_workdir(task, base, workdir)
-    env = base_env(cfg)
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
-    session = make_sandbox(cfg).create(workdir, safe(tag))
-    try:
-        run_for = step_runner(session, logs_dir, tag, workdir, work_root / f".{tag}.env", secrets, env)
-        if task.get("setup"):
-            run_for("")(task["setup"], task.get("setup_timeout", 900), "setup")
-        git_dir = git_root / f"{tag}.git"
-        baseline = make_baseline(workdir, git_dir)
-        snap = Path(tempfile.mkdtemp(prefix=f".{tag}.protected-", dir=work_root))
-        snapshot_protected(task, workdir, snap)
-        if solution is not None:
-            safe_copy_into(solution, workdir, ignore=PYCACHE)  # never through a link the repo left in the workdir
-        changes = collect_changes(baseline)
-        rmtree_inside(git_dir, git_root)
-        restore_protected(task, workdir, snap)
-        rmtree_inside(snap, work_root)
-        with_task = {**cfg, "tasks": [task]}
-        judge = make_judge(with_task, secrets, load_redactor(cfg["judge"]) if uses_judge(with_task) else None)
-        passed, _ = grade_trial(
-            grade_plan(task), task, base, workdir, changes, run_for, judge, grader_logger(logs_dir, tag, secrets)
-        )
-    finally:
-        session.destroy()
-    rmtree_inside(workdir, work_root)
+    with_task = {**cfg, "tasks": [task]}
+    request = attempt.AttemptRequest(
+        task=task,
+        base=base,
+        tag=tag,
+        session_name=textsafe.safe(tag),
+        sandbox=make_sandbox(cfg),
+        work_root=work_root,
+        git_root=git_root,
+        logs_dir=logs_dir,
+        env=base_env(cfg),
+        secrets=secrets,
+        grade_plan=grade_plan(task),
+        make_judge=lambda: make_judge(
+            with_task, secrets, load_redactor(cfg["judge"]) if uses_judge(with_task) else None
+        ),
+        snapshot_dir=lambda: Path(tempfile.mkdtemp(prefix=f".{tag}.protected-", dir=work_root)),
+        destroy=lambda session: execution.destroy_or_warn(session, tag),
+        lost=lost,
+        beat=lambda phase: None,
+    )
+    passed = attempt.run_attempt(request, attempt.CopySolution(solution)).passed
+    workspace.rmtree_inside(request.workdir, work_root)
     return passed
 
 
@@ -1500,13 +710,16 @@ def validate_task_behavior(cfg: Mapping[str, Any], task: Mapping[str, Any], base
     """The M2 check of a suite task (needs its `solution` key): the graders on the untouched repo and with the
     solution. It runs repo and test code only through the engine path of `run`: `prepare_workdir`, `run_step` (so
     `wrap()`, the env allowlist and log redaction) and `rmtree_inside`. The caller has applied `require_sandbox`."""
-    slug = safe(task["id"])
+    slug = textsafe.safe(task["id"])
+    lost: list[str] = []
     with tempfile.TemporaryDirectory(prefix="harness-bench-git-") as git_root:
-        untouched = run_task_attempt(cfg, task, base, work_root, Path(git_root), f"validate-{slug}-untouched", None)
-        solved = run_task_attempt(
-            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-solution", Path(task["solution"])
+        untouched = run_task_attempt(
+            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-untouched", None, lost
         )
-    return TaskCheck(task_id=task["id"], untouched_passed=untouched, solution_passed=solved)
+        solved = run_task_attempt(
+            cfg, task, base, work_root, Path(git_root), f"validate-{slug}-solution", Path(task["solution"]), lost
+        )
+    return TaskCheck(task_id=task["id"], untouched_passed=untouched, solution_passed=solved, lost=bool(lost))
 
 
 def make_run_info(
@@ -1569,48 +782,6 @@ class _Matrix:
     sinks: SinkFeed
 
 
-@dataclass(frozen=True)
-class _Planned:
-    """One trial of the matrix, before it runs."""
-
-    task: Mapping[str, Any]
-    harness: Mapping[str, Any]
-    hname: str
-    model: str
-    rep: int
-    runner: HarnessRunner
-    price: Mapping[str, Any] | None
-
-
-def planned_trials(cfg: Mapping[str, Any], only: Sequence[str] | None, reps: int) -> Iterator[_Planned]:
-    """Every trial of the matrix in run order: pairs, then tasks, then repetitions."""
-    for pair in cfg["matrix"]:
-        if only and pair["harness"] not in only:
-            continue
-        for task in cfg["tasks"]:
-            for rep in range(1, reps + 1):
-                yield planned_trial(cfg, pair, task, rep)
-
-
-def planned_trial(cfg: Mapping[str, Any], pair: Mapping[str, Any], task: Mapping[str, Any], rep: int) -> _Planned:
-    """The trial of one matrix pair, one task and one repetition."""
-    hname, model = pair["harness"], pair["model"]
-    harness = cfg["harnesses"][hname]
-    price = cfg.get("prices", {}).get(pair.get("price", model))
-    return _Planned(task, harness, hname, model, rep, runner_for(harness), price)
-
-
-def planned_trial_id(run_id: str, planned: _Planned) -> str:
-    """The `trial_id` the trial will have in `trials.jsonl`: known before it runs, so resume can match it."""
-    target = Target(harness=planned.hname, harness_version=planned.runner.version(), model=planned.model, params={})
-    return trial_id(run_id, planned.task["id"], target.target_id, planned.rep)
-
-
-def config_hash(cfg: Mapping[str, Any]) -> str:
-    """The hash of the config as written (`${VAR}` references, not values; suite tasks left out)."""
-    return sha256_json({**cfg, "tasks": [t for t in cfg["tasks"] if "suite" not in t]})
-
-
 def open_resumed_run(out_dir: Path, run_id: str, cfg: Mapping[str, Any], force: bool) -> RunWriter:
     """The writer of the run `run_id` for `--resume`. Exits with a message when the run cannot be resumed: it does not
     exist, its files are invalid, the config is not the one it ran with, or a live process still holds it."""
@@ -1637,7 +808,7 @@ def discard_leftovers(heartbeat_path: Path) -> None:
         path = Path(value) if isinstance(value, str) else None
         owned = path and path.name.startswith(prefix) and path.parent.resolve() == tmp.resolve()
         if owned and path and not path.is_symlink() and holds_token(path, data.get(f"{key}_token")):
-            rmtree_inside(path, tmp)
+            workspace.rmtree_inside(path, tmp)
 
 
 def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
@@ -1652,8 +823,9 @@ def restore_legacy_rows(writer: RunWriter, results_path: Path) -> None:
 
 
 def _run_matrix(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path, git_root: Path) -> None:
-    cfg = expand_suites(cfg, base)
-    validate_config(cfg)
+    with exit_on_config_error():
+        cfg = expand_suites(cfg, base)
+        validate_and_warn(cfg)
     resume_id = getattr(args, "resume", None)
     if resume_id and args.dry_run:
         sys.exit("resume: --resume and --dry-run cannot be combined")
@@ -1702,7 +874,7 @@ def _run_matrix(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path, gi
             resuming=bool(resume_id),
             sinks=SinkFeed(
                 make_sinks(cfg, base),
-                lambda message: print(redact(message, secrets), file=sys.stderr),
+                lambda message: print(textsafe.redact(message, secrets), file=sys.stderr),
             ),
         )
         shared.sinks.open(writer.info)
@@ -1736,11 +908,11 @@ def _run_matrix(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path, gi
 def sink_feed(cfg: Mapping[str, Any], base: Path) -> SinkFeed:
     """The sinks of the config behind a feed that reports a failing sink (with secrets redacted) and never raises."""
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
-    return SinkFeed(make_sinks(cfg, base), lambda message: print(redact(message, secrets), file=sys.stderr))
+    return SinkFeed(make_sinks(cfg, base), lambda message: print(textsafe.redact(message, secrets), file=sys.stderr))
 
 
 def run_trial_isolated(
-    cfg: Mapping[str, Any], base: Path, writer: RunWriter, planned: _Planned, tid: str
+    cfg: Mapping[str, Any], base: Path, writer: RunWriter, planned: Planned, tid: str
 ) -> TrialResult:
     """One trial of a run that other workers share (ADR 0012): its own private work dir (unless `work_dir` is set),
     its own private baseline git dir, its own sandbox session and its own sink feed, all gone when it returns or
@@ -1803,19 +975,17 @@ def classify_agent_end(runner: HarnessRunner, rc: int, timed_out: bool, stdout: 
     return classify_agent(rc, timed_out, stdout, stderr, hint)
 
 
-def _trial_tag(planned: _Planned) -> str:
-    return f"{safe(planned.task['id'])}__{safe(planned.hname)}__{safe(planned.model)}__r{planned.rep}"
+def _trial_tag(planned: Planned) -> str:
+    parts = (planned.task["id"], planned.hname, planned.model)
+    return "__".join(textsafe.safe(part) for part in parts) + f"__r{planned.rep}"
 
 
-def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
-    """One attempt at a trial: workdir, setup, baseline, agent, audit diff, protected paths, graders. The attempt's
-    sandbox session is always destroyed."""
+def _attempt_trial(m: _Matrix, planned: Planned, tid: str) -> _Attempt:
+    """One attempt at a trial (`hbench.attempt`, with the agent) and its legacy row."""
     task, h, hname, model, rep = planned.task, planned.harness, planned.hname, planned.model, planned.rep
     runner, price = planned.runner, planned.price
     cmd = runner.command(model, task["prompt"])
-    m.heartbeat.beat(tid, "setup")
     tag = _trial_tag(planned)
-    workdir = m.work_root / tag
     run_tag = f"bench-{datetime.now().strftime('%Y%m%d%H%M%S')}-{tag}"
     cmd_env = base_env(m.cfg)
     # Pi/OpenCode/Codex send BENCH_TAG as x-litellm-tags; the ids let a harness config send them as headers too
@@ -1823,108 +993,61 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
     harness_env = {k: expand_env(v).replace("{run_tag}", run_tag) for k, v in h.get("env", {}).items()}
     agent_env.update(harness_env)
     secrets = list(m.secrets) + [v for v in harness_env.values() if v != run_tag]
-    if workdir.exists():
-        rmtree_inside(workdir, m.work_root)
-    prepare_workdir(task, m.base, workdir)
-    env_file = m.work_root / f".{tag}.env"
-    env_file.unlink(missing_ok=True)  # the env file of a killed run holds secrets
-    rc: int | None = None
-    timed_out = False
-    stdout = stderr = ""
-    t0 = time.time()
-    wall: float | None = None
-    usage = empty_usage()
-    parse_ok = False
-    passed = False
-    grader_results: list[GraderResult] = []
-    infra: list[TerminationReason] = []  # what the grading reports as the infrastructure's fault
-    container_failed = False
+
+    def beat(phase: str) -> None:
+        m.heartbeat.beat(tid, phase)
+
+    def snapshot_dir() -> Path:
+        snap = m.work_root / f".{tag}.protected"
+        if snap.exists():
+            workspace.rmtree_inside(snap, m.work_root)
+        snap.mkdir()
+        return snap
+
+    agent = attempt.AgentRun(
+        runner=runner,
+        command=cmd,
+        env=agent_env,
+        timeout=task.get("timeout", m.cfg.get("timeout", 1800)),
+        logs_dir=m.logs_dir,
+        tag=tag,
+        secrets=secrets,
+        beat=beat,
+    )
     lost: list[str] = []  # why a step's container could not be shown to be gone: the trial then fails closed
+    verdict = attempt.AttemptVerdict()
+    container_failed = False
     try:
-        session = m.sandbox.create(workdir, tid)
-        try:
-            if task.get("setup"):
-                run_step(
-                    session,
-                    task["setup"],
-                    cmd_env,
-                    task.get("setup_timeout", 900),
-                    m.logs_dir / f"{tag}.setup.log",
-                    workdir,
-                    env_file,
-                    secrets,
-                    lost,
-                )
-            runner.prepare(workdir)
-            git_dir = m.git_root / f"{tag}.git"
-            baseline = make_baseline(workdir, git_dir)
-            snap = m.work_root / f".{tag}.protected"
-            if snap.exists():
-                rmtree_inside(snap, m.work_root)
-            snap.mkdir()
-            snapshot_protected(task, workdir, snap)
-
-            print(f"run   {tag}", flush=True)
-            m.heartbeat.beat(tid, "agent")
-            t0 = time.time()
-            write_env_file(agent_env, env_file)
-            try:
-                rc, timed_out, stdout, stderr = run_proc(
-                    wrap(session, cmd, env_file),
-                    workdir,
-                    agent_env,
-                    task.get("timeout", m.cfg.get("timeout", 1800)),
-                )
-            finally:
-                env_file.unlink(missing_ok=True)
-                end_step_or_record(
-                    session, lost
-                )  # the agent's container must be gone before anything reads the workdir
-            wall = time.time() - t0
-            (m.logs_dir / f"{tag}.agent.jsonl").write_text(redact(stdout, secrets))
-            (m.logs_dir / f"{tag}.agent.stderr").write_text(redact(stderr, secrets))
-
-            parsed = runner.parse_usage(stdout)
-            parse_ok = parsed is not None
-            usage = parsed or empty_usage()
-
-            # Captured before the protected paths are restored: an edit there must still count as a change.
-            changes = UNKNOWN_CHANGES if lost else collect_changes(baseline)
-            save_diff(baseline, m.logs_dir / f"{tag}.diff", secrets=secrets)
-            rmtree_inside(git_dir, m.git_root)
-            restore_protected(task, workdir, snap)
-            rmtree_inside(snap, m.work_root)
-
-            run_for = step_runner(session, m.logs_dir, tag, workdir, env_file, secrets, cmd_env, lost)
-
-            m.heartbeat.beat(tid, "grade")
-            judge = make_judge(m.cfg, secrets, m.redactor)
-            if not lost:  # a container that may still write to the workdir is never graded
-                passed, grader_results = grade_trial(
-                    m.plans[task["id"]],
-                    task,
-                    m.base,
-                    workdir,
-                    changes,
-                    run_for,
-                    judge,
-                    grader_logger(m.logs_dir, tag, secrets),
-                    infra,
-                )
-            passed = passed and not lost  # also when it was a grader's own container
-        finally:
-            destroy_or_warn(session, tag)
+        request = attempt.AttemptRequest(
+            task=task,
+            base=m.base,
+            tag=tag,
+            session_name=tid,
+            sandbox=m.sandbox,
+            work_root=m.work_root,
+            git_root=m.git_root,
+            logs_dir=m.logs_dir,
+            env=cmd_env,
+            secrets=secrets,
+            grade_plan=m.plans[task["id"]],
+            make_judge=lambda: make_judge(m.cfg, secrets, m.redactor),
+            snapshot_dir=snapshot_dir,
+            destroy=lambda session: execution.destroy_or_warn(session, tag),
+            lost=lost,
+            beat=beat,
+        )
+        verdict = attempt.run_attempt(request, agent)
     except SandboxError as e:  # the sandbox failed inside this trial (not its config, which `make_sandbox` checks)
-        print(f"warning: {tag}: the sandbox failed: {redact(str(e), secrets)}")
+        print(f"warning: {tag}: the sandbox failed: {textsafe.redact(str(e), secrets)}")
         container_failed = True
-        passed = False
-    if wall is None:
-        wall = time.time() - t0
+    passed, grader_results, infra = verdict.passed, verdict.grader_results, verdict.infra
+    rc, timed_out, t0, usage, parse_ok = agent.rc, agent.timed_out, agent.started, agent.usage, agent.parse_ok
+    wall = time.time() - t0 if agent.wall is None else agent.wall
     test_to = any(r.timed_out for r in grader_results)
     if container_failed:
         reason = TerminationReason.CONTAINER_START
     elif rc is not None and (rc != 0 or timed_out):
-        reason = classify_agent_end(runner, rc, timed_out, stdout, stderr)
+        reason = classify_agent_end(runner, rc, timed_out, agent.stdout, agent.stderr)
     elif infra and not test_to:  # a hidden test that timed out stays a timeout
         reason = infra[0]
     else:
@@ -1955,7 +1078,7 @@ def _attempt_trial(m: _Matrix, planned: _Planned, tid: str) -> _Attempt:
     return _Attempt(row=row, grader_results=grader_results, test_timed_out=test_to, reason=reason, lost=bool(lost))
 
 
-def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
+def _run_trial(m: _Matrix, planned: Planned, tid: str) -> TrialResult:
     """One trial: an attempt, then its two result rows (`trials.jsonl` first, flushed to disk, so a crash between the
     two can only lose the legacy row)."""
     task, runner = planned.task, planned.runner
@@ -1998,22 +1121,16 @@ def _run_trial(m: _Matrix, planned: _Planned, tid: str) -> TrialResult:
     else:  # another worker recorded this very trial first (an orchestrator retry): its record counts
         print(f"skip  {tag} (already recorded)", flush=True)
     if not m.keep:
-        rmtree_inside(workdir, m.work_root)
+        workspace.rmtree_inside(workdir, m.work_root)
     return stored
 
 
 # ---------------------------------------------------------------- LiteLLM
 
 
-def check_litellm_url(base_url: str, name: str = "litellm.base_url") -> None:
-    """Exits unless `base_url` is https, or http to localhost. `name` is the setting shown in the message."""
-    if url_allowed(base_url):
-        return
-    sys.exit(f"{name} must use https (http only for localhost): {base_url}")
-
-
 def litellm_get(base_url: str, key: str, path: str, params: Mapping[str, Any]) -> Any:
-    check_litellm_url(base_url)
+    with exit_on_config_error():
+        check_litellm_url(base_url)
     url = base_url.rstrip("/") + path + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
     opener = urllib.request.build_opener(NoRedirect)
@@ -2028,8 +1145,8 @@ def judge_post(url: str, headers: Mapping[str, str], body: bytes, timeout: float
     any other failure (HTTP status, timeout, connection) is raised as it is for the judge to wrap."""
     try:
         check_litellm_url(url, "judge.base_url")
-    except SystemExit as e:
-        raise JudgeError(str(e.code)) from e
+    except ConfigError as e:
+        raise JudgeError(str(e)) from e
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     # `timeout` alone limits each socket operation, so a server that drips the status line, the headers or the body
     # never times out. urllib gives no hook before each operation, so the whole exchange runs in a daemon thread
@@ -2097,7 +1214,7 @@ def gateway_judge(section: Mapping[str, Any], secrets: Iterable[str], plugin: Ca
     secret_list = list(secrets)
 
     def redact_for_judge(text: str) -> str:
-        text = redact(text, secret_list)
+        text = textsafe.redact(text, secret_list)
         return plugin(text) if plugin else text
 
     return GatewayJudge(
@@ -2114,7 +1231,8 @@ def gateway_judge(section: Mapping[str, Any], secrets: Iterable[str], plugin: Ca
 def calibration_judge(cfg: Mapping[str, Any]) -> Judge:
     """The judge for `judge calibrate`: the config must have a valid `judge` section (checked here), whether or not
     a task uses it. Its redaction covers the same secrets as a run."""
-    check_judge_section(cfg)
+    with exit_on_config_error():
+        check_judge_section(cfg)
     secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
     return gateway_judge(cfg["judge"], secrets, load_redactor(cfg["judge"]))
 
@@ -2162,7 +1280,8 @@ def row_tags(r: Mapping[str, Any]) -> list[Any]:
 
 def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) -> None:
     lcfg = cfg.get("litellm") or sys.exit("config has no 'litellm' section")
-    require_env_ref(lcfg.get("api_key"), "litellm.api_key")
+    with exit_on_config_error():
+        require_env_ref(lcfg.get("api_key"), "litellm.api_key")
     base_url, key = expand_env(lcfg["base_url"]), expand_env(lcfg["api_key"])
     if not base_url or not key:
         sys.exit("litellm.base_url / litellm.api_key empty (check env vars)")
@@ -2178,19 +1297,27 @@ def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) 
     for row in logs:
         for t in row_tags(row):
             by_tag.setdefault(t, []).append(row)
-    matched = 0
+    matched = total = 0
     spend_by_tag = {}
-    for r in runs:
-        hits = by_tag.get(r.get("run_tag"), [])
-        if hits:
-            matched += 1
-            r["cost_litellm"] = sum(num(h, "spend") for h in hits)
-            spend_by_tag[r["run_tag"]] = r["cost_litellm"]
-            r["litellm_requests"] = len(hits)
-            r["litellm_prompt_tokens"] = sum(num(h, "prompt_tokens") for h in hits)
-            r["litellm_completion_tokens"] = sum(num(h, "completion_tokens") for h in hits)
-    results_path.write_text("".join(json.dumps(r) + "\n" for r in runs))
-    print(f"LiteLLM: {len(logs)} log rows, {matched}/{len(runs)} runs matched by tag")
+
+    def with_spend(text: str) -> str:
+        """The rows as they are now: other workers may have appended while the spend logs were read."""
+        nonlocal matched, total
+        current = list(json_lines(text))
+        total = len(current)
+        for r in current:
+            hits = by_tag.get(r.get("run_tag"), [])
+            if hits:
+                matched += 1
+                r["cost_litellm"] = sum(num(h, "spend") for h in hits)
+                spend_by_tag[r["run_tag"]] = r["cost_litellm"]
+                r["litellm_requests"] = len(hits)
+                r["litellm_prompt_tokens"] = sum(num(h, "prompt_tokens") for h in hits)
+                r["litellm_completion_tokens"] = sum(num(h, "completion_tokens") for h in hits)
+        return "".join(json.dumps(r) + "\n" for r in current)
+
+    rewrite_locked(results_path, with_spend)
+    print(f"LiteLLM: {len(logs)} log rows, {matched}/{total} runs matched by tag")
     print(f"contract: {apply_gateway_costs(results_path.parent, spend_by_tag)} trials updated")
     if matched < len(tagged):
         print(
@@ -2205,7 +1332,7 @@ def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) 
 
 def aggregate(rows: Iterable[Mapping[str, Any]], cost_source: str) -> list[dict[str, Any]]:
     """Per harness x model entries from legacy rows (the work is done over contract trials)."""
-    return report.aggregate(trials_from_rows(rows), cost_source)
+    return [asdict(entry) for entry in report.aggregate(trials_from_rows(rows), cost_source)]
 
 
 def load_calibration(cfg: Mapping[str, Any], base: Path) -> Calibration | None:
@@ -2251,8 +1378,9 @@ def cmd_report(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) -> 
     if not rows:
         sys.exit(f"no results in {results_path}")
     cost_source = getattr(args, "cost_source", None) or cfg.get("cost_source", "auto")
-    check_cost_source(cost_source)
-    within_pp, target_width = report_options(cfg)
+    with exit_on_config_error():
+        check_cost_source(cost_source)
+        within_pp, target_width = report_options(cfg)
     null_harnesses = {name for name, h in cfg.get("harnesses", {}).items() if h.get("parser") == "null"}
     trials = trials_from_rows(rows, warn=print)
     only = sorted(set(getattr(args, "report_only", None) or []))
@@ -5463,7 +4591,7 @@ def redactor_for(name: str, config: Mapping[str, Any]) -> Callable[[str], str]:
 
 ```python
 """The network rules every outgoing request follows: https (http only for localhost), no redirects, a total
-deadline and a cap on the reply that is read. `check_litellm_url` (the engine) and the OTLP sink share them."""
+deadline and a cap on the reply that is read. The engine and the OTLP sink share them."""
 
 import threading
 import urllib.error
@@ -5472,6 +4600,8 @@ import urllib.request
 from collections.abc import Mapping
 from email.message import Message
 from typing import IO
+
+from hbench.errors import ConfigError
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 MAX_REPLY_BYTES = 1_000_000
@@ -5485,6 +4615,12 @@ def url_allowed(url: str) -> bool:
     """Whether `url` is https, or http to localhost."""
     u = urllib.parse.urlparse(url)
     return u.scheme == "https" or (u.scheme == "http" and u.hostname in LOCAL_HOSTS)
+
+
+def check_litellm_url(base_url: str, name: str = "litellm.base_url") -> None:
+    """Raises `ConfigError` unless `base_url` is https, or http to localhost. `name` is the setting in the message."""
+    if not url_allowed(base_url):
+        raise ConfigError(f"{name} must use https (http only for localhost): {base_url}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -6775,6 +5911,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from hbench import config as configuration
+from hbench import execution
+from hbench.env import base_env, env_var_names, expand_env
+from hbench.errors import ConfigError
+from hbench.net import check_litellm_url
 from hbench.sandboxes import Sandbox
 from hbench.sandboxes.docker import DockerSandbox
 from hbench.suites import SuiteError
@@ -6791,29 +5932,29 @@ class Check:
 
 
 def run_checks(cfg: Mapping[str, Any], base: Path, network: bool, engine: ModuleType | None = None) -> list[Check]:
-    """Every check of `cfg` (as loaded from the config file in `base`). `engine` is the `harness_bench` module
-    (found like the CLI finds it when not given). An invalid config is one failed `config` check: nothing else can
-    be judged then."""
-    if engine is None:
-        from hbench.cli import _engine  # here, not at the top: the CLI imports this module
-
-        engine = _engine()
+    """Every check of `cfg` (as loaded from the config file in `base`). `engine` is the `harness_bench` module, used
+    only for the `network` checks (found like the CLI finds it when not given). An invalid config is one failed
+    `config` check: nothing else can be judged then."""
     try:
-        expanded = engine.expand_suites(cfg, base)
-        engine.validate_config(expanded)
-    except SystemExit as e:  # the engine reports a config error by exiting with the message
-        return [Check("config", False, str(e.code))]
+        expanded = configuration.expand_suites(cfg, base)
+        configuration.validate_and_warn(expanded)
+    except ConfigError as e:
+        return [Check("config", False, str(e))]
     except (KeyError, SuiteError) as e:
         return [Check("config", False, f"missing or invalid setting: {e}")]
-    sandbox: Sandbox = engine.make_sandbox(expanded)
-    env = engine.base_env(expanded)
-    checks = [Check("config", True, "valid"), _env_check(expanded, engine)]
-    checks += _sandbox_checks(sandbox, expanded, engine, env)
+    sandbox = configuration.make_sandbox(expanded)
+    env = base_env(expanded)
+    checks = [Check("config", True, "valid"), _env_check(expanded)]
+    checks += _sandbox_checks(sandbox, env)
     image_ready = all(c.ok for c in checks if c.name == "sandbox")
-    checks += _harness_checks(expanded, sandbox, image_ready, engine, env)
-    urls = _url_checks(expanded, engine)
+    checks += _harness_checks(expanded, sandbox, image_ready, env)
+    urls = _url_checks(expanded)
     checks += urls
     if network and urls[0].ok and not urls[0].warning and expanded.get("litellm"):
+        if engine is None:
+            from hbench.cli import _engine  # here, not at the top: the CLI imports this module
+
+            engine = _engine()
         checks += _network_checks(expanded["litellm"], engine)
     return checks
 
@@ -6821,18 +5962,18 @@ def run_checks(cfg: Mapping[str, Any], base: Path, network: bool, engine: Module
 # ---------------------------------------------------------------- environment
 
 
-def _referenced_variables(cfg: Mapping[str, Any], engine: ModuleType) -> list[str]:
+def _referenced_variables(cfg: Mapping[str, Any]) -> list[str]:
     """Every variable a `${VAR}` of the config reads: harness env, `litellm` and `judge`."""
     values = [v for harness in cfg["harnesses"].values() for v in harness.get("env", {}).values()]
     for section in ("litellm", "judge"):
         values += [v for v in (cfg.get(section) or {}).values() if isinstance(v, str)]
-    return sorted({name for value in values for name in engine.env_var_names(value)})
+    return sorted({name for value in values for name in env_var_names(value)})
 
 
-def _env_check(cfg: Mapping[str, Any], engine: ModuleType) -> Check:
+def _env_check(cfg: Mapping[str, Any]) -> Check:
     """A `${VAR}` that is not set is a failure (it would expand to nothing); an `env_passthrough` name that is not
     set is only passed on when it is, so it is a warning."""
-    names = _referenced_variables(cfg, engine)
+    names = _referenced_variables(cfg)
     missing = [name for name in names if not os.environ.get(name)]
     unset_passthrough = [name for name in cfg.get("env_passthrough", []) if name not in os.environ]
     if missing:
@@ -6846,10 +5987,10 @@ def _env_check(cfg: Mapping[str, Any], engine: ModuleType) -> Check:
 # ---------------------------------------------------------------- sandbox
 
 
-def _run(engine: ModuleType, argv: list[str], env: Mapping[str, str], cwd: Path | None = None) -> tuple[int, str, str]:
-    """`(returncode, stdout, stderr)` of a helper command through the engine's `run_proc`; 127 when it is missing."""
+def _run(argv: list[str], env: Mapping[str, str], cwd: Path | None = None) -> tuple[int, str, str]:
+    """`(returncode, stdout, stderr)` of a helper command through `run_proc`; 127 when it is missing."""
     try:
-        rc, _, out, err = engine.run_proc(argv, cwd, env, PROBE_TIMEOUT_S)
+        rc, _, out, err = execution.run_proc(argv, cwd, env, PROBE_TIMEOUT_S)
     except OSError as e:
         return 127, "", f"{argv[0]}: {e.strerror}"
     return rc, out, err
@@ -6859,17 +6000,15 @@ def _first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
-def _sandbox_checks(
-    sandbox: Sandbox, cfg: Mapping[str, Any], engine: ModuleType, env: Mapping[str, str]
-) -> list[Check]:
+def _sandbox_checks(sandbox: Sandbox, env: Mapping[str, str]) -> list[Check]:
     if not isinstance(sandbox, DockerSandbox):
         note = "" if sandbox.isolated else ": no isolation, a run needs --allow-unsandboxed"
         return [Check("sandbox", True, sandbox.describe() + note)]
-    return [_image_check(sandbox, engine, env), _network_check(sandbox, engine, env)]
+    return [_image_check(sandbox, env), _network_check(sandbox, env)]
 
 
-def _image_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, str]) -> Check:
-    rc, out, err = _run(engine, ["docker", "image", "inspect", sandbox.image], env)
+def _image_check(sandbox: DockerSandbox, env: Mapping[str, str]) -> Check:
+    rc, out, err = _run(["docker", "image", "inspect", sandbox.image], env)
     if rc:
         reason = _first_line(err) or f"exit {rc}"
         return Check(
@@ -6887,11 +6026,11 @@ def _image_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, s
     return Check("sandbox", True, f"{sandbox.describe()}, image present")
 
 
-def _network_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str, str]) -> Check:
+def _network_check(sandbox: DockerSandbox, env: Mapping[str, str]) -> Check:
     if sandbox.network == "none":
         return Check("network", True, "none: no network inside the container")
     create = f"docker network create --internal {sandbox.network}"
-    rc, out, err = _run(engine, ["docker", "network", "inspect", sandbox.network], env)
+    rc, out, err = _run(["docker", "network", "inspect", sandbox.network], env)
     if rc:
         return Check("network", False, f"docker has no network {sandbox.network!r} ({_first_line(err)}): {create}")
     try:
@@ -6912,9 +6051,7 @@ def _network_check(sandbox: DockerSandbox, engine: ModuleType, env: Mapping[str,
 # ---------------------------------------------------------------- harness CLIs
 
 
-def _harness_checks(
-    cfg: Mapping[str, Any], sandbox: Sandbox, image_ready: bool, engine: ModuleType, env: Mapping[str, str]
-) -> list[Check]:
+def _harness_checks(cfg: Mapping[str, Any], sandbox: Sandbox, image_ready: bool, env: Mapping[str, str]) -> list[Check]:
     """One check per harness of the matrix: its CLI is where the sandbox runs it."""
     names = list(dict.fromkeys(pair["harness"] for pair in cfg["matrix"]))
     checks = []
@@ -6924,7 +6061,7 @@ def _harness_checks(
         if cli is None:
             checks.append(Check(f"harness {name}", True, "no command to look up"))
         elif isinstance(sandbox, DockerSandbox):
-            checks.append(_probe_in_container(name, cli, sandbox, image_ready, engine, env))
+            checks.append(_probe_in_container(name, cli, sandbox, image_ready, env))
         else:
             checks.append(_look_up_on_path(name, cli, sandbox))
     return checks
@@ -6945,7 +6082,7 @@ def _look_up_on_path(name: str, cli: str, sandbox: Sandbox) -> Check:
 
 
 def _probe_in_container(
-    name: str, cli: str, sandbox: DockerSandbox, image_ready: bool, engine: ModuleType, env: Mapping[str, str]
+    name: str, cli: str, sandbox: DockerSandbox, image_ready: bool, env: Mapping[str, str]
 ) -> Check:
     """`<cli> --version` in the sandbox, with the limits and the no-network default of an agent."""
     check = f"harness {name}"
@@ -6953,10 +6090,10 @@ def _probe_in_container(
         return Check(check, False, "not checked: the image is not available")
     with tempfile.TemporaryDirectory(prefix="harness-bench-doctor-") as tmp:
         workdir, env_file = Path(tmp), Path(tmp) / "env"
-        engine.write_env_file({}, env_file)
+        execution.write_env_file({}, env_file)
         session = sandbox.create(workdir, f"doctor-{secrets.token_hex(4)}")  # a name of its own per invocation
         try:
-            rc, out, err = _run(engine, session.argv([cli, "--version"], env_file), env, workdir)
+            rc, out, err = _run(session.argv([cli, "--version"], env_file), env, workdir)
         finally:
             session.destroy()
     if rc:
@@ -6967,7 +6104,7 @@ def _probe_in_container(
 # ---------------------------------------------------------------- URLs and the gateway
 
 
-def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
+def _url_checks(cfg: Mapping[str, Any]) -> list[Check]:
     """The LiteLLM and judge URLs follow the https rule (http only for localhost)."""
     urls = {
         f"{section}.base_url": str(cfg[section]["base_url"])
@@ -6978,14 +6115,14 @@ def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
         return [Check("urls", True, "no litellm or judge section")]
     problems, unset = [], []
     for setting, raw in urls.items():
-        missing = sorted(n for n in engine.env_var_names(raw) if not os.environ.get(n))
+        missing = sorted(n for n in env_var_names(raw) if not os.environ.get(n))
         if missing:
             unset += missing
             continue
         try:
-            engine.check_litellm_url(engine.expand_env(raw), setting)
-        except SystemExit as e:
-            problems.append(str(e.code))
+            check_litellm_url(expand_env(raw), setting)
+        except ConfigError as e:
+            problems.append(str(e))
     if problems:
         return [Check("urls", False, "; ".join(problems))]
     if unset:
@@ -6995,7 +6132,7 @@ def _url_checks(cfg: Mapping[str, Any], engine: ModuleType) -> list[Check]:
 
 def _network_checks(litellm: Mapping[str, Any], engine: ModuleType) -> list[Check]:
     """One `GET` of the health endpoint and one of a single page of spend logs, both to the configured gateway."""
-    url, key = engine.expand_env(litellm["base_url"]), engine.expand_env(litellm.get("api_key", ""))
+    url, key = expand_env(litellm["base_url"]), expand_env(litellm.get("api_key", ""))
     now = datetime.now(UTC)
     fmt = "%Y-%m-%d %H:%M:%S"
     spend = {"start_date": (now - timedelta(hours=1)).strftime(fmt), "end_date": now.strftime(fmt)}
@@ -7039,7 +6176,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import IO, Any, Self, TextIO
+from typing import IO, Any, Self, TextIO, cast
 
 from hbench.core.models import ContractError, Costs, RunInfo, TrialResult, TrialStatus
 
@@ -7077,7 +6214,7 @@ def locked_append(path: Path, text: str) -> None:
     """Append `text` to `path` under an exclusive `flock`: write, flush, `fsync`, unlock. Workers on one run directory
     take turns, so no line is ever torn or interleaved (ADR 0012; it needs a filesystem where `flock` works). Under the
     lock no live writer is mid-write, so a last line without its newline was cut short by a crash: it is dropped."""
-    with path.open("a+b") as f, _exclusive(f):
+    with _locked_file(path, "a+b") as f:
         size = os.fstat(f.fileno()).st_size
         if size:
             f.seek(size - 1)
@@ -7104,6 +6241,23 @@ class LogCursor:
 
 
 @contextlib.contextmanager
+def _locked_file(path: Path, mode: str) -> Iterator[IO[Any]]:
+    """Open `path` under an exclusive `flock`. A rewrite replaces the file, so a writer that waited for the lock of
+    the old one opens the new one instead of writing where no reader looks."""
+    while True:
+        with path.open(mode) as f, _exclusive(f):
+            if os.stat(path).st_ino == os.fstat(f.fileno()).st_ino:
+                yield f
+                return
+
+
+def rewrite_locked(path: Path, change: Callable[[str], str]) -> None:
+    """Replace the text of the line file `path` with `change(text)`; appenders wait, so no line is lost."""
+    with _locked_file(path, "r") as f:
+        atomic_write(path, change(f.read()))
+
+
+@contextlib.contextmanager
 def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
     """Open the line file `path` for reading and appending under an exclusive `flock` and yield it with its complete
     lines. Under the lock no live writer is mid-write, so anything after the last newline was cut short by a crash and
@@ -7112,7 +6266,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
     Only the lines added since the `cursor`'s last read come back, so a long file is not read again for every line.
     A file that shrank or was replaced (another inode) is read from the start: `cursor.fresh` is True and
     `cursor.ids` and `cursor.errors` are emptied; the caller refills it from the lines it gets."""
-    with path.open("a+") as f, _exclusive(f):
+    with _locked_file(path, "a+") as f:
         stat = os.fstat(f.fileno())
         start = cursor.offset if cursor.inode == stat.st_ino and cursor.offset <= stat.st_size else 0
         f.seek(start)
@@ -7125,7 +6279,7 @@ def locked_log(path: Path, cursor: LogCursor) -> Iterator[tuple[TextIO, str]]:
             cursor.ids.clear()
             cursor.errors.clear()
         cursor.fresh, cursor.inode, cursor.offset = start == 0, stat.st_ino, end
-        yield f, complete
+        yield cast(TextIO, f), complete
 
 
 @contextlib.contextmanager
@@ -7328,14 +6482,15 @@ def apply_gateway_costs(out_dir: Path, costs_by_tag: Mapping[str, float]) -> int
     valid = _valid_costs(costs_by_tag)
     updated = 0
     for path in sorted(out_dir.glob("*/trials.jsonl")):
-        try:
-            trials, matched = _rewritten(path, valid)
-        except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
-            print(f"warning: {path} skipped, not valid trial data: {e}")
-            continue
-        if matched:
-            atomic_write(path, "".join(json.dumps(t.to_dict()) + "\n" for t in trials))
-            updated += matched
+        with _locked_file(path, "r"):
+            try:
+                trials, matched = _rewritten(path, valid)
+            except ValueError as e:  # ContractError and json.JSONDecodeError are both ValueErrors
+                print(f"warning: {path} skipped, not valid trial data: {e}")
+                continue
+            if matched:
+                atomic_write(path, "".join(json.dumps(t.to_dict()) + "\n" for t in trials))
+                updated += matched
     return updated
 
 
@@ -7544,6 +6699,14 @@ def bootstrap_ratio_ci(
     return stats[int(tail * n_boot)], stats[min(n_boot - 1, int((1 - tail) * n_boot))]
 
 
+def percentile(values: Sequence[float], level: float) -> float:
+    """Nearest-rank percentile: the smallest value with at least `level` of the values at or below it. It is always
+    one of the values, so a small sample is not interpolated into a latency that never happened."""
+    if not values or not 0 <= level <= 1:
+        raise ValueError(f"need values and a level from 0 to 1, got {len(values)} value(s) and {level}")
+    return sorted(values)[max(math.ceil(level * len(values) - 1e-9), 1) - 1]
+
+
 def mcnemar_exact(b: int, c: int) -> float:
     """Two-sided exact McNemar p-value for `b` and `c` discordant pairs."""
     n = b + c
@@ -7647,9 +6810,9 @@ import csv
 import math
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from hbench.calibration import MIN_KAPPA, MIN_LABELS, Calibration, calibration_status
 from hbench.core.models import CostSource, TerminationReason, TrialResult, TrialStatus
@@ -7661,6 +6824,7 @@ from hbench.stats import (
     mean_over_tasks,
     pareto_front,
     pass_at_k,
+    percentile,
     pass_hat_k,
     reps_for_ci_width,
     rerun_disagreement,
@@ -7736,6 +6900,53 @@ def _rerun_disagreement(trials: Sequence[TrialResult]) -> float | None:
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class TargetSummary:
+    """The figures of one harness x model pair. The field order is the CSV column order.
+
+    A cost that is not fully known is `None`, never 0. A cost or token figure per solved task is
+    `inf` when nothing was solved.
+    """
+
+    harness: str
+    model: str
+    cost_source: str
+    runs: int
+    solved: int
+    pass_rate: float
+    tokens_total: int
+    tokens_per_run: float
+    tokens_per_solved: float
+    cache_hit: float
+    cost_total: float | None
+    cost_per_run: float | None
+    cost_per_solved: float | None
+    cost_per_1m_tokens: float | None
+    avg_turns: float
+    avg_wall_s: float
+    parse_failures: int
+    pass_ci_low: float
+    pass_ci_high: float
+    k: int
+    pass_at_k: float
+    pass_hat_k: float
+    cost_per_solved_ci_low: float | None
+    cost_per_solved_ci_high: float | None
+    tie_with: int | None
+    pareto: bool
+    reps_needed: int | None
+    null_control: bool
+    tool_calls_per_run: float | None
+    tool_calls_per_solved: float | None
+    errors: int
+    wasted_cost: float | None
+    rerun_disagreement: float | None
+    cost_known: int
+    cost_partial: float | None
+    latency_p50_s: float
+    latency_p95_s: float
+
+
 def _pair_entry(
     harness: str,
     model: str,
@@ -7745,7 +6956,7 @@ def _pair_entry(
     errored: Sequence[TrialResult] = (),
     null: bool,
     target_ci_width: float,
-) -> dict[str, Any]:
+) -> TargetSummary:
     n = len(trials)
     solved = sum(1 for t in trials if t.passed)
     tokens = sum(t.usage.total_tokens for t in trials)
@@ -7754,6 +6965,7 @@ def _pair_entry(
     picked = [t.usage.costs.pick(source) for t in trials]
     costs = [c for c, _ in picked]
     cost = None if any(c is None for c in costs) else sum(c for c in costs if c is not None)
+    known_costs = [c for c in costs if c is not None]
     names = sorted({_NAME_BY_SOURCE[s] for c, s in picked if c is not None})
     calls = [t.usage.tool_calls for t in trials]
     tool_calls = None if any(c is None for c in calls) else sum(c for c in calls if c is not None)
@@ -7762,57 +6974,67 @@ def _pair_entry(
     pass_low, pass_high = wilson_interval(solved, n)
     cost_ci = _cost_interval(harness, model, trials, costs)
     wasted = [t.usage.costs.pick(source)[0] for t in errored]
-    return {
-        "harness": harness,
-        "model": model,
-        "cost_source": "+".join(names) or "n/a",
-        "runs": n,
-        "solved": solved,
-        "pass_rate": solved / n,
-        "tokens_total": tokens,
-        "tokens_per_run": tokens / n,
-        "tokens_per_solved": tokens / solved if solved else math.inf,
-        "cache_hit": cache_read / (cache_read + fresh_in) if cache_read + fresh_in else 0,
-        "cost_total": cost,
-        "cost_per_run": cost / n if cost is not None else None,
-        "cost_per_solved": (cost / solved if solved else math.inf) if cost is not None else None,
-        "cost_per_1m_tokens": cost / tokens * 1e6 if cost is not None and tokens else None,
-        "avg_turns": sum(t.usage.turns for t in trials) / n,
-        "avg_wall_s": sum(t.latency_s for t in trials) / n,
-        "parse_failures": sum(1 for t in trials if not t.usage.parsed),
-        "pass_ci_low": pass_low,
-        "pass_ci_high": pass_high,
-        "k": k,
-        "pass_at_k": mean_over_tasks(counts, k, pass_at_k),
-        "pass_hat_k": mean_over_tasks(counts, k, pass_hat_k),
-        "cost_per_solved_ci_low": cost_ci[0] if cost_ci else None,
-        "cost_per_solved_ci_high": cost_ci[1] if cost_ci else None,
-        "tie_with": None,
-        "pareto": False,
-        "reps_needed": reps_for_ci_width(solved / n, target_ci_width, len(counts)),
-        "null_control": null,
-        "tool_calls_per_run": tool_calls / n if tool_calls is not None else None,
-        "tool_calls_per_solved": (tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
-        "errors": len(errored),
-        "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
-        "rerun_disagreement": _rerun_disagreement(trials),
-    }
+    latencies = [t.latency_s for t in trials]
+    return TargetSummary(
+        harness=harness,
+        model=model,
+        cost_source="+".join(names) or "n/a",
+        runs=n,
+        solved=solved,
+        pass_rate=solved / n,
+        tokens_total=tokens,
+        tokens_per_run=tokens / n,
+        tokens_per_solved=tokens / solved if solved else math.inf,
+        cache_hit=cache_read / (cache_read + fresh_in) if cache_read + fresh_in else 0,
+        cost_total=cost,
+        cost_per_run=cost / n if cost is not None else None,
+        cost_per_solved=(cost / solved if solved else math.inf) if cost is not None else None,
+        cost_per_1m_tokens=cost / tokens * 1e6 if cost is not None and tokens else None,
+        avg_turns=sum(t.usage.turns for t in trials) / n,
+        avg_wall_s=sum(latencies) / n,
+        parse_failures=sum(1 for t in trials if not t.usage.parsed),
+        pass_ci_low=pass_low,
+        pass_ci_high=pass_high,
+        k=k,
+        pass_at_k=mean_over_tasks(counts, k, pass_at_k),
+        pass_hat_k=mean_over_tasks(counts, k, pass_hat_k),
+        cost_per_solved_ci_low=cost_ci[0] if cost_ci else None,
+        cost_per_solved_ci_high=cost_ci[1] if cost_ci else None,
+        tie_with=None,
+        pareto=False,
+        reps_needed=reps_for_ci_width(solved / n, target_ci_width, len(counts)),
+        null_control=null,
+        tool_calls_per_run=tool_calls / n if tool_calls is not None else None,
+        tool_calls_per_solved=(tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
+        errors=len(errored),
+        wasted_cost=None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
+        rerun_disagreement=_rerun_disagreement(trials),
+        cost_known=len(known_costs),
+        cost_partial=sum(known_costs) if known_costs else None,
+        latency_p50_s=percentile(latencies, 0.5),
+        latency_p95_s=percentile(latencies, 0.95),
+    )
 
 
-def _mark_ties_and_frontier(table: list[dict[str, Any]]) -> None:
-    """Fill `tie_with` and `pareto` once the table is sorted. Null pairs and unknown costs take part in neither."""
+def _with_ties_and_frontier(table: Sequence[TargetSummary]) -> list[TargetSummary]:
+    """Fill `tie_with` and `pareto` of a sorted table. Null pairs and unknown costs take part in neither."""
     intervals: list[Interval | None] = [
         None
-        if e["null_control"] or e["cost_per_solved_ci_low"] is None
-        else (e["cost_per_solved_ci_low"], e["cost_per_solved_ci_high"])
+        if e.null_control or e.cost_per_solved_ci_low is None or e.cost_per_solved_ci_high is None
+        else (e.cost_per_solved_ci_low, e.cost_per_solved_ci_high)
         for e in table
     ]
-    for entry, leader in zip(table, tie_leaders(intervals), strict=True):
-        entry["tie_with"] = leader
-    eligible = [e for e in table if e["cost_per_run"] is not None and e["solved"] and not e["null_control"]]
-    on_front = pareto_front([(e["cost_per_run"], e["pass_rate"]) for e in eligible])
-    for entry, flag in zip(eligible, on_front, strict=True):
-        entry["pareto"] = flag
+    eligible = [
+        (i, e.cost_per_run, e.pass_rate)
+        for i, e in enumerate(table)
+        if e.cost_per_run is not None and e.solved and not e.null_control
+    ]
+    flags = pareto_front([(cost, rate) for _, cost, rate in eligible])
+    front = {i for (i, _, _), flag in zip(eligible, flags, strict=True) if flag}
+    return [
+        replace(entry, tie_with=leader, pareto=i in front)
+        for i, (entry, leader) in enumerate(zip(table, tie_leaders(intervals), strict=True))
+    ]
 
 
 def aggregate(
@@ -7821,7 +7043,7 @@ def aggregate(
     *,
     null_harnesses: Collection[str] = (),
     target_ci_width: float = 0.2,
-) -> list[dict[str, Any]]:
+) -> list[TargetSummary]:
     """One entry per harness x model pair, cheapest per solved task first (unknown costs next, negative controls last).
 
     Besides the cost and token figures, each entry carries the uncertainty of its pass rate and cost, ties,
@@ -7845,13 +7067,12 @@ def aggregate(
         for (h, m), ts in groups.items()
     ]
 
-    def sort_key(entry: dict[str, Any]) -> tuple[bool, bool, float, float]:
-        c = entry["cost_per_solved"]
-        return (entry["null_control"], c is None, c if c is not None else 0, -entry["pass_rate"])
+    def sort_key(entry: TargetSummary) -> tuple[bool, bool, float, float]:
+        c = entry.cost_per_solved
+        return (entry.null_control, c is None, c if c is not None else 0, -entry.pass_rate)
 
     table.sort(key=sort_key)
-    _mark_ties_and_frontier(table)
-    return table
+    return _with_ties_and_frontier(table)
 
 
 def unscored_pairs(trials: Sequence[TrialResult]) -> list[tuple[str, str, int]]:
@@ -7861,64 +7082,69 @@ def unscored_pairs(trials: Sequence[TrialResult]) -> list[tuple[str, str, int]]:
     return sorted((h, m, n) for (h, m), n in errors.items() if (h, m) not in scored)
 
 
-def write_csv(table: Sequence[Mapping[str, Any]], path: Path) -> None:
+def write_csv(table: Sequence[TargetSummary], path: Path) -> None:
     if not table:  # every trial was an error: nothing to rank
         path.write_text("")
         return
     with path.open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(table[0].keys()))
+        w = csv.DictWriter(f, fieldnames=[field.name for field in fields(TargetSummary)])
         w.writeheader()
-        w.writerows(table)
+        w.writerows(asdict(entry) for entry in table)
 
 
 _HEAD = (
     "| # | Harness | Model | Solved | Pass rate | Cost/solved | Cost/run "
-    "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) "
+    "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) | p50 (s) | p95 (s) "
     "| Cost source | Pass 95% CI | pass@k | pass^k | Cost/solved 95% CI | Tie | Pareto "
     "| Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |"
 )
-_COLUMNS = 25
+_COLUMNS = 27
 
 
 def _range(low: float | None, high: float | None, fmt: Callable[[float], str], unit: str = "") -> str:
     return "n/a" if low is None or high is None else f"{fmt(low)}–{fmt(high)}{unit}"
 
 
-def _table_line(i: int, t: Mapping[str, Any]) -> str:
+def _cost_source_cell(t: TargetSummary) -> str:
+    """The cost source; a partly known cost adds its coverage and the sum of the known costs (not ranked)."""
+    if t.cost_partial is None or t.cost_known == t.runs:
+        return str(t.cost_source)
+    return f"{t.cost_source} ({t.cost_known}/{t.runs} costs, partial {fmt_money(t.cost_partial)})"
+
+
+def _table_line(i: int, t: TargetSummary) -> str:
     return (
-        f"| {i} | {t['harness']} | {t['model']} | {t['solved']}/{t['runs']} "
-        f"| {t['pass_rate']:.0%} | {fmt_money(t['cost_per_solved'])} | {fmt_money(t['cost_per_run'])} "
-        f"| {fmt_money(t['cost_per_1m_tokens'])} | {fmt_int(t['tokens_per_solved'])} "
-        f"| {fmt_int(t['tokens_per_run'])} | {t['cache_hit']:.0%} | {t['avg_turns']:.1f} "
-        f"| {t['avg_wall_s']:.0f} | {t['cost_source']} "
-        f"| {_range(t['pass_ci_low'], t['pass_ci_high'], lambda v: f'{v * 100:.0f}', '%')} "
-        f"| {t['pass_at_k']:.0%} (k={t['k']}) | {t['pass_hat_k']:.0%} (k={t['k']}) "
-        f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
-        f"| {'' if t['tie_with'] is None else f'={t["tie_with"]}'} | {'yes' if t['pareto'] else ''} "
-        f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} "
-        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} "
-        f"| {'-' if t['rerun_disagreement'] is None else f'{t["rerun_disagreement"]:.0%}'} |"
+        f"| {i} | {t.harness} | {t.model} | {t.solved}/{t.runs} "
+        f"| {t.pass_rate:.0%} | {fmt_money(t.cost_per_solved)} | {fmt_money(t.cost_per_run)} "
+        f"| {fmt_money(t.cost_per_1m_tokens)} | {fmt_int(t.tokens_per_solved)} "
+        f"| {fmt_int(t.tokens_per_run)} | {t.cache_hit:.0%} | {t.avg_turns:.1f} "
+        f"| {t.avg_wall_s:.0f} | {t.latency_p50_s:.0f} | {t.latency_p95_s:.0f} | {_cost_source_cell(t)} "
+        f"| {_range(t.pass_ci_low, t.pass_ci_high, lambda v: f'{v * 100:.0f}', '%')} "
+        f"| {t.pass_at_k:.0%} (k={t.k}) | {t.pass_hat_k:.0%} (k={t.k}) "
+        f"| {_range(t.cost_per_solved_ci_low, t.cost_per_solved_ci_high, fmt_money)} "
+        f"| {'' if t.tie_with is None else f'={t.tie_with}'} | {'yes' if t.pareto else ''} "
+        f"| {fmt_tool_calls(t.tool_calls_per_run)} | {fmt_tool_calls(t.tool_calls_per_solved)} "
+        f"| {t.errors} | {fmt_money(t.wasted_cost)} "
+        f"| {'-' if t.rerun_disagreement is None else f'{t.rerun_disagreement:.0%}'} |"
     )
 
 
-def _name(t: Mapping[str, Any]) -> str:
-    return f"{t['harness']}/{t['model']}"
+def _name(t: TargetSummary) -> str:
+    return f"{t.harness}/{t.model}"
 
 
-def _recommendation_lines(table: Sequence[Mapping[str, Any]], within_pp: float) -> list[str]:
+def _recommendation_lines(table: Sequence[TargetSummary], within_pp: float) -> list[str]:
     """The cheapest pair per solved task among those within `within_pp` points of the best pass rate."""
-    real = [t for t in table if not t["null_control"]]
+    real = [t for t in table if not t.null_control]
     if not real:
         return []
-    best = max(t["pass_rate"] for t in real)
+    best = max(t.pass_rate for t in real)
     eligible = [
-        t
-        for t in real
-        if t["solved"] and t["cost_per_solved"] is not None and t["pass_rate"] >= best - within_pp / 100 - 1e-9
+        t for t in real if t.solved and t.cost_per_solved is not None and t.pass_rate >= best - within_pp / 100 - 1e-9
     ]
     if not eligible:
         return []
-    pick = min(eligible, key=lambda t: t["cost_per_solved"])
+    pick = min(eligible, key=lambda t: t.cost_per_solved or 0.0)
     return [
         "",
         f"**Recommendation:** {_name(pick)} — cheapest per solved task within {within_pp:g} pp "
@@ -7926,23 +7152,23 @@ def _recommendation_lines(table: Sequence[Mapping[str, Any]], within_pp: float) 
     ]
 
 
-def _pareto_lines(table: Sequence[Mapping[str, Any]]) -> list[str]:
-    front = [t for t in table if t["pareto"]]
+def _pareto_lines(table: Sequence[TargetSummary]) -> list[str]:
+    front = [t for t in table if t.pareto]
     if not front:
         return []
     lines = ["", "## Pareto frontier (cost per run × pass rate)", ""]
-    return lines + [f"- {_name(t)}: {fmt_money(t['cost_per_run'])} per run, {t['pass_rate']:.0%}" for t in front]
+    return lines + [f"- {_name(t)}: {fmt_money(t.cost_per_run)} per run, {t.pass_rate:.0%}" for t in front]
 
 
-def _null_control_lines(table: Sequence[Mapping[str, Any]]) -> list[str]:
-    nulls = [t for t in table if t["null_control"]]
+def _null_control_lines(table: Sequence[TargetSummary]) -> list[str]:
+    nulls = [t for t in table if t.null_control]
     if not nulls:
         return []
-    passed = [t for t in nulls if t["solved"]]
+    passed = [t for t in nulls if t.solved]
     lines = ["", "## Negative control", ""]
     if not passed:
         return lines + ["null control solved nothing."]
-    names = ", ".join(f"{_name(t)} ({t['solved']}/{t['runs']})" for t in passed)
+    names = ", ".join(f"{_name(t)} ({t.solved}/{t.runs})" for t in passed)
     return lines + [f"**Warning:** null control solved tasks: {names}. The hidden tests are too lenient."]
 
 
@@ -7969,8 +7195,8 @@ def drop_saturated(trials: Sequence[TrialResult], null_harnesses: Collection[str
     return [t for t in trials if t.task_id not in saturated]
 
 
-def _discrimination_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
-    null = {t["harness"] for t in table if t["null_control"]}
+def _discrimination_lines(table: Sequence[TargetSummary], trials: Sequence[TrialResult]) -> list[str]:
+    null = {t.harness for t in table if t.null_control}
     saturated, unsolved = task_discrimination(_real_trials(trials, null))
     lines = []
     if saturated:
@@ -7984,16 +7210,16 @@ def _outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tupl
     return {(t.task_id, t.rep): t.passed for t in trials if t.scored and (t.target.harness, t.target.model) == pair}
 
 
-def _paired_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
+def _paired_lines(table: Sequence[TargetSummary], trials: Sequence[TrialResult]) -> list[str]:
     """Exact McNemar test between the best-ranked real pair and every other real pair, pairing runs by task and rep."""
-    real = [(rank, t) for rank, t in enumerate(table, 1) if not t["null_control"]]
+    real = [(rank, t) for rank, t in enumerate(table, 1) if not t.null_control]
     if len(real) < 2:
         return []
     (ref_rank, ref), others = real[0], real[1:]
-    ref_out = _outcomes(trials, (ref["harness"], ref["model"]))
+    ref_out = _outcomes(trials, (ref.harness, ref.model))
     lines = []
     for rank, t in others:
-        out = _outcomes(trials, (t["harness"], t["model"]))
+        out = _outcomes(trials, (t.harness, t.model))
         shared = ref_out.keys() & out.keys()
         if not shared:
             continue
@@ -8006,17 +7232,17 @@ def _paired_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResu
     return ["", f"## Paired comparison vs #{ref_rank} (McNemar, exact)", "", note, ""] + lines
 
 
-def _reps_text(t: Mapping[str, Any], trials: Sequence[TrialResult]) -> str:
-    if t["reps_needed"] is not None:
-        return str(t["reps_needed"])
-    own = [x for x in trials if (x.target.harness, x.target.model) == (t["harness"], t["model"])]
+def _reps_text(t: TargetSummary, trials: Sequence[TrialResult]) -> str:
+    if t.reps_needed is not None:
+        return str(t.reps_needed)
+    own = [x for x in trials if (x.target.harness, x.target.model) == (t.harness, t.model)]
     return f"more than {MAX_RUNS // len(_task_counts(own))}"
 
 
 def _repetitions_lines(
-    table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult], target_ci_width: float
+    table: Sequence[TargetSummary], trials: Sequence[TrialResult], target_ci_width: float
 ) -> list[str]:
-    real = [t for t in table if not t["null_control"]]
+    real = [t for t in table if not t.null_control]
     if not real:
         return []
     lines = [
@@ -8027,8 +7253,8 @@ def _repetitions_lines(
     return ["", "## Repetitions", ""] + lines
 
 
-def _per_task_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
-    pairs = [(t["harness"], t["model"]) for t in table]
+def _per_task_lines(table: Sequence[TargetSummary], trials: Sequence[TrialResult]) -> list[str]:
+    pairs = [(t.harness, t.model) for t in table]
     lines = [
         "",
         "## Per task (solved/runs)",
@@ -8051,13 +7277,13 @@ def _suite_kind_of(task_id: str, suite_kinds: Mapping[str, str]) -> str | None:
     return suite_kinds.get(suite) if slash else None
 
 
-def _failed_regressions(table: Sequence[Mapping[str, Any]], regression: Sequence[TrialResult]) -> list[str]:
+def _failed_regressions(table: Sequence[TargetSummary], regression: Sequence[TrialResult]) -> list[str]:
     """`pair (task solved/runs)` for every regression task a real (non-null) pair did not solve in every run."""
     failed = []
     for entry in table:
-        if entry["null_control"]:
+        if entry.null_control:
             continue
-        mine = [t for t in regression if (t.target.harness, t.target.model) == (entry["harness"], entry["model"])]
+        mine = [t for t in regression if (t.target.harness, t.target.model) == (entry.harness, entry.model)]
         for task in sorted({t.task_id for t in mine}):
             runs = [t for t in mine if t.task_id == task]
             if not all(t.passed for t in runs):
@@ -8066,7 +7292,7 @@ def _failed_regressions(table: Sequence[Mapping[str, Any]], regression: Sequence
 
 
 def _suite_kind_lines(
-    table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult], suite_kinds: Mapping[str, str]
+    table: Sequence[TargetSummary], trials: Sequence[TrialResult], suite_kinds: Mapping[str, str]
 ) -> list[str]:
     """Solved/runs per pair for each suite kind, and a warning for every regression task a real pair failed.
     Only when the trials come from more than one kind: a lone kind says nothing the main table does not."""
@@ -8077,7 +7303,7 @@ def _suite_kind_lines(
             by_kind.setdefault(kind, []).append(t)
     if len(by_kind) < 2:
         return []
-    pairs = [(t["harness"], t["model"]) for t in table]
+    pairs = [(t.harness, t.model) for t in table]
     lines = [
         "",
         "## By suite kind",
@@ -8163,7 +7389,7 @@ def _failure_reason_lines(trials: Sequence[TrialResult]) -> list[str]:
 
 
 def render_markdown(
-    table: Sequence[Mapping[str, Any]],
+    table: Sequence[TargetSummary],
     trials: Sequence[TrialResult],
     cost_source: str,
     now: datetime,
@@ -8192,12 +7418,12 @@ def render_markdown(
     unscored = _no_scored_lines(trials)
     reasons = _failure_reason_lines(trials)
     trials = [t for t in trials if t.scored]
-    bad = [t for t in table if t["parse_failures"]]
+    bad = [t for t in table if t.parse_failures]
     if bad:
         lines += [
             "",
             "**Warning:** no token data from the harness for: "
-            + ", ".join(f"{t['harness']}/{t['model']} ({t['parse_failures']})" for t in bad)
+            + ", ".join(f"{t.harness}/{t.model} ({t.parse_failures})" for t in bad)
             + ". See `results/logs/*.agent.jsonl`.",
         ]
     lines += _recommendation_lines(table, recommend_within_pp)
@@ -8565,6 +7791,1226 @@ def suite_tasks(suite: Suite) -> list[dict[str, Any]]:
     return tasks
 ```
 
+`hbench/textsafe.py`:
+
+```python
+"""Text made safe: secrets redacted, names fit for a path."""
+
+import re
+from collections.abc import Iterable
+
+SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def safe(s: object) -> str:
+    """Filesystem-safe fragment: no separators, no leading dots."""
+    return SAFE_NAME.sub("_", str(s)).lstrip(".") or "_"
+
+
+def redact(text: str, secrets: Iterable[str]) -> str:
+    for s in secrets:
+        if s and len(s) >= 8:
+            text = text.replace(s, "***REDACTED***")
+    return text
+```
+
+`hbench/errors.py`:
+
+```python
+"""The typed error of a bad config. Library code raises it; the engine turns it into the exit the CLI shows."""
+
+import contextlib
+import sys
+from collections.abc import Iterator
+
+
+class ConfigError(Exception):
+    """A setting is missing or invalid. The message is the one the CLI prints."""
+
+
+@contextlib.contextmanager
+def exit_on_config_error() -> Iterator[None]:
+    """Exit with the message of a `ConfigError`: how a command reports it."""
+    try:
+        yield
+    except ConfigError as e:
+        sys.exit(str(e))
+```
+
+`hbench/env.py`:
+
+```python
+"""Environment references of a config (`${VAR}`) and the environment that commands get."""
+
+import os
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from hbench.errors import ConfigError
+from hbench.sinks import sink_secret_vars
+
+
+def expand_env(value: str) -> str:
+    return re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m.group(1), ""), value)
+
+
+# Environment the agent and the setup/test commands get. Everything else (cloud
+# credentials, tokens, SSH agent, the LiteLLM spend key) stays out unless a harness
+# names it explicitly in its "env" block.
+BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR")
+
+
+def env_var_names(value: str | None) -> set[str]:
+    return set(re.findall(r"\$\{(\w+)\}", value or ""))
+
+
+def base_env(cfg: Mapping[str, Any]) -> dict[str, str]:
+    env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
+    for k in cfg.get("env_passthrough", []):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    for k in spend_key_vars(cfg):
+        env.pop(k, None)
+    return env
+
+
+def spend_key_vars(cfg: Mapping[str, Any]) -> set[str]:
+    """The environment variables that hold a gateway key (LiteLLM spend key, judge key, the header values of the sinks):
+    never given to an agent, always redacted."""
+    judge = cfg.get("judge")
+    judge_key = judge.get("api_key") if isinstance(judge, Mapping) else None
+    return (
+        env_var_names((cfg.get("litellm") or {}).get("api_key"))
+        | env_var_names(judge_key if isinstance(judge_key, str) else None)
+        | sink_secret_vars(cfg)
+    )
+
+
+def require_env_ref(value: object, name: str) -> None:
+    """Raises `ConfigError` unless `value` is exactly one `${VAR}` reference. A key written into the config is not
+    in the environment, so the redaction of logs and the filter of the agent's environment would never know it."""
+    if not isinstance(value, str) or not re.fullmatch(r"\$\{\w+\}", value):
+        raise ConfigError(
+            f"{name} must name an environment variable, written exactly ${{VAR}}; "
+            "a key written in the config is never redacted"
+        )
+```
+
+`hbench/config.py`:
+
+```python
+"""The config of a benchmark: suites expanded into tasks, validation, the sandbox and sinks it names, and the hash
+that ties a run to it. A config stays a validated `Mapping`, so the hash covers it as written."""
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from hbench import execution, report, textsafe
+from hbench.core.ids import sha256_json
+from hbench.env import base_env, env_var_names, expand_env, require_env_ref, spend_key_vars
+from hbench.errors import ConfigError
+from hbench.graders import grade_plan
+from hbench.net import check_litellm_url
+from hbench.runners import runner_for
+from hbench.sandboxes import Sandbox, sandbox_for
+from hbench.sinks import sinks_for
+from hbench.sinks.base import Sink
+from hbench.suites import SUITE_ONLY_KEYS, SUITE_PATH_KEYS, Suite, SuiteError, load_suite, suite_tasks
+
+
+def check_cost_source(name: str) -> None:
+    if name not in report.COST_SOURCES:
+        raise ConfigError(f"invalid cost_source {name!r}: use one of {', '.join(report.COST_SOURCES)}")
+
+
+def report_options(cfg: Mapping[str, Any]) -> tuple[float, float]:
+    """`(recommend_within_pp, target_ci_width)` from the config, validated; raises `ConfigError` naming the key."""
+    pp = cfg.get("recommend_within_pp", 5)
+    width = cfg.get("target_ci_width", 0.2)
+    if isinstance(pp, bool) or not isinstance(pp, int | float) or not 0 <= pp <= 100:
+        raise ConfigError(f"invalid recommend_within_pp {pp!r}: use a number from 0 to 100")
+    if isinstance(width, bool) or not isinstance(width, int | float) or not 0 < width <= 1:
+        raise ConfigError(f"invalid target_ci_width {width!r}: use a number above 0 and up to 1")
+    return pp, width
+
+
+def load_config_suites(cfg: Mapping[str, Any], base: Path) -> list[Suite]:
+    """The suites listed in the config's `suites` key (directories relative to the config).
+    Raises `SuiteError` naming the entry and the problem."""
+    entries = cfg.get("suites", [])
+    if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
+        raise SuiteError("suites must be a list of suite directories")
+    loaded = []
+    for entry in entries:
+        try:
+            loaded.append(load_suite(base / entry))
+        except SuiteError as e:
+            raise SuiteError(f"suite {entry}: {e}") from e
+    return loaded
+
+
+def check_config_tasks(cfg: Mapping[str, Any]) -> None:
+    """Raises `ConfigError` when a config task carries a key only a suite task has: the engine reads `suite` to tell
+    suite tasks (someone else's data, with a narrower git policy) from the user's own.
+    A config task must not set it."""
+    for task in cfg.get("tasks", []):
+        reserved = sorted(SUITE_ONLY_KEYS & task.keys())
+        if reserved:
+            raise ConfigError(
+                f"task {task.get('id')!r}: key(s) {', '.join(reserved)} are reserved for suite tasks; remove them"
+            )
+
+
+def expand_suites(cfg: Mapping[str, Any], base: Path) -> Mapping[str, Any]:
+    """`cfg` with the tasks of its suites appended to `tasks`. A config without `suites` is returned as it is.
+    A task id used twice (two suites of one name, or a config task with the id of a suite task) exits naming both."""
+    check_config_tasks(cfg)
+    try:
+        suites = load_config_suites(cfg, base)
+    except SuiteError as e:
+        raise ConfigError(str(e)) from None
+    if not suites:
+        return cfg
+    tasks = list(cfg.get("tasks", []))
+    origin = {task["id"]: "config tasks" for task in tasks}
+    for suite in suites:
+        for task in suite_tasks(suite):
+            if task["id"] in origin:
+                raise ConfigError(
+                    f"duplicate task id {task['id']!r}: defined in {origin[task['id']]} and in suite {suite.path}"
+                )
+            origin[task["id"]] = f"suite {suite.path}"
+            tasks.append(task)
+    return {**cfg, "tasks": tasks}
+
+
+def valid_task_id(task: Mapping[str, Any]) -> bool:
+    """A config task id is one safe name. A suite task id is `<suite>/<task>`, each part a safe name."""
+    task_id = str(task["id"])
+    parts = task_id.split("/") if "suite" in task else [task_id]
+    if "suite" in task and (len(parts) != 2 or not all(parts)):
+        return False
+    return not any(textsafe.SAFE_NAME.search(part) or part.startswith(".") for part in parts)
+
+
+JUDGE_KEYS = frozenset({"base_url", "api_key", "model", "timeout", "max_artifact_bytes", "calibration", "redactor"})
+
+
+JUDGE_TIMEOUT = 120
+
+
+JUDGE_MAX_ARTIFACT_BYTES = 200_000
+
+
+def uses_judge(cfg: Mapping[str, Any]) -> bool:
+    """Whether a task of `cfg` has an `llm_rubric` grader, the only reason the engine ever calls the judge."""
+    return any(
+        isinstance(grader, Mapping) and grader.get("type") == "llm_rubric"
+        for task in cfg.get("tasks", [])
+        for grader in (task.get("graders") if isinstance(task.get("graders"), list) else [])
+    )
+
+
+def _judge_text(section: Mapping[str, Any], key: str) -> str:
+    """The required string `judge.<key>` with its `${VAR}` references expanded, which must not be empty."""
+    value = section.get(key)
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"judge.{key} must be a non-empty string")
+    expanded = expand_env(value)
+    if not expanded:
+        names = ", ".join(sorted(env_var_names(value))) or "the value"
+        raise ConfigError(f"judge.{key} is empty: set the environment variable {names}")
+    return expanded
+
+
+def validate_judge(cfg: Mapping[str, Any]) -> None:
+    """`check_judge_section`, but only for a config with an `llm_rubric` task: without one the engine never reads
+    the section."""
+    if uses_judge(cfg):
+        check_judge_section(cfg)
+
+
+def check_judge_section(cfg: Mapping[str, Any]) -> None:
+    """Raises `ConfigError` unless the `judge` section of `cfg` is complete and its URL passes the rule
+    of `check_litellm_url`."""
+    section = cfg.get("judge")
+    if not isinstance(section, Mapping):
+        raise ConfigError(
+            "the config needs a 'judge' object with base_url, api_key and model (llm_rubric and judge calibrate use it)"
+        )
+    unknown = sorted(set(section) - JUDGE_KEYS)
+    if unknown:
+        raise ConfigError(f"judge: unknown key(s) {', '.join(unknown)}")
+    check_litellm_url(_judge_text(section, "base_url"), "judge.base_url")
+    require_env_ref(section.get("api_key"), "judge.api_key")
+    _judge_text(section, "api_key")
+    if not isinstance(section.get("model"), str) or not section["model"]:
+        raise ConfigError("judge.model must be a non-empty string")
+    timeout = section.get("timeout", JUDGE_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
+        raise ConfigError(f"judge.timeout must be a number of seconds above 0, got {timeout!r}")
+    limit = section.get("max_artifact_bytes", JUDGE_MAX_ARTIFACT_BYTES)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ConfigError(f"judge.max_artifact_bytes must be a whole number above 0, got {limit!r}")
+    for key in ("calibration", "redactor"):
+        if key in section and (not isinstance(section[key], str) or not section[key]):
+            raise ConfigError(f"judge.{key} must be a non-empty string")
+
+
+def validate_config(cfg: Mapping[str, Any]) -> list[str]:
+    """Raises `ConfigError` for the first problem of an expanded config. Returns the warning lines to print."""
+    warnings: list[str] = []
+    check_cost_source(cfg.get("cost_source", "auto"))
+    if cfg.get("litellm"):
+        require_env_ref(cfg["litellm"].get("api_key"), "litellm.api_key")
+    report_options(cfg)
+    file_names: dict[str, str] = {}
+    for task in cfg["tasks"]:
+        if not valid_task_id(task):
+            raise ConfigError(f"invalid task id {task['id']!r}: use only letters, digits, _ . - (no leading dot)")
+        if file_names.setdefault(textsafe.safe(task["id"]), task["id"]) != task["id"]:
+            other = file_names[textsafe.safe(task["id"])]
+            raise ConfigError(f"task ids {other!r} and {task['id']!r} would share the same file names")
+        for field in ("repo", "ref"):
+            if str(task.get(field, "")).startswith("-"):
+                raise ConfigError(f"task {task['id']}: {field} must not start with '-'")
+        for p in task.get("protected_paths", []):
+            if Path(p).is_absolute() or ".." in Path(p).parts:
+                raise ConfigError(f"task {task['id']}: protected path {p!r} must be relative, without '..'")
+        try:
+            grade_plan(task)
+        except ValueError as e:
+            raise ConfigError(f"task {task['id']}: {e}") from None
+        if (
+            task.get("hidden_tests")
+            and "graders" in task
+            and not any(g.get("type") == "hidden_tests" for g in task["graders"])
+        ):
+            warnings.append(
+                f"warning: task {task['id']} sets 'hidden_tests' but its graders have no hidden_tests grader: ignored"
+            )
+    for name, harness in cfg["harnesses"].items():
+        if textsafe.SAFE_NAME.search(name):
+            raise ConfigError(f"invalid harness name {name!r}")
+        try:
+            runner_for(harness)
+        except ValueError as e:
+            raise ConfigError(f"harness {name}: {e}") from None
+    validate_judge(cfg)
+    make_sandbox(cfg)  # raises `ConfigError` for a bad `sandbox` section (a tag instead of a digest, bad limits)
+    make_sinks(cfg, Path())  # likewise for `sinks`; building a sink does no I/O, so the base only matters to `run`
+    leaked = spend_key_vars(cfg) & (
+        set(cfg.get("env_passthrough", []))
+        | {v for h in cfg["harnesses"].values() for val in h.get("env", {}).values() for v in env_var_names(val)}
+    )
+    if leaked:
+        raise ConfigError(f"LiteLLM spend key {sorted(leaked)} must not be passed to agents")
+    return warnings
+
+
+def validate_and_warn(cfg: Mapping[str, Any]) -> None:
+    """`validate_config`, printing its warnings."""
+    for warning in validate_config(cfg):
+        print(warning)
+
+
+def make_sandbox(cfg: Mapping[str, Any]) -> Sandbox:
+    """The sandbox of the config (ADR 0010); raises `ConfigError` when its section is invalid. Its helper commands
+    (`docker rm`) go through `run_proc` with the env allowlist, like every other command."""
+    try:
+        return sandbox_for(cfg, execution.run_proc, base_env(cfg))
+    except ValueError as e:  # SandboxError and PluginError
+        raise ConfigError(f"sandbox: {e}") from None
+
+
+def make_sinks(cfg: Mapping[str, Any], base: Path) -> list[Sink]:
+    """The sinks of the config (ADR 0011); raises `ConfigError` when a `sinks` entry is invalid."""
+    try:
+        return sinks_for(cfg, base)
+    except ValueError as e:  # SinkError and PluginError
+        raise ConfigError(f"sinks: {e}") from None
+
+
+def config_hash(cfg: Mapping[str, Any]) -> str:
+    """The hash of the config as written (`${VAR}` references, not values; suite tasks left out)."""
+    return sha256_json({**cfg, "tasks": [t for t in cfg["tasks"] if "suite" not in t]})
+
+
+def stable_task(task: Mapping[str, Any]) -> dict[str, Any]:
+    """`task` as it enters the hash of a run. A suite task's directories are relative to its suite directory, so the
+    hash does not depend on the checkout path. A git URL stays as it is."""
+    if "suite" not in task:
+        return dict(task)
+    root = Path(task["suite_dir"])
+    stable = {k: v for k, v in task.items() if k != "suite_dir"}
+    for key in SUITE_PATH_KEYS:
+        if key in stable and Path(stable[key]).is_relative_to(root):
+            stable[key] = Path(stable[key]).relative_to(root).as_posix()
+    return stable
+
+
+def suite_version_of(tasks: Sequence[Mapping[str, Any]]) -> str:
+    """What `RunInfo.suite_version` records: the hash of the tasks, led by `name@version,...` when suites ran."""
+    labels = list(dict.fromkeys(t["suite_label"] for t in tasks if "suite" in t))
+    digest = sha256_json([stable_task(t) for t in tasks])[:12]
+    return f"{','.join(labels)}+{digest}" if labels else digest
+```
+
+`hbench/planning.py`:
+
+```python
+"""The plan of a run: which trials the matrix of a config makes, in which order, and the id each one will have.
+`run` and `hbench.api` share it."""
+
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from hbench.core.ids import trial_id
+from hbench.core.models import Target
+from hbench.runners import runner_for
+from hbench.runners.base import HarnessRunner
+
+
+@dataclass(frozen=True)
+class Planned:
+    """One trial of the matrix, before it runs."""
+
+    task: Mapping[str, Any]
+    harness: Mapping[str, Any]
+    hname: str
+    model: str
+    rep: int
+    runner: HarnessRunner
+    price: Mapping[str, Any] | None
+
+
+def planned_trials(cfg: Mapping[str, Any], only: Sequence[str] | None, reps: int) -> Iterator[Planned]:
+    """Every trial of the matrix in run order: pairs, then tasks, then repetitions."""
+    for pair in cfg["matrix"]:
+        if only and pair["harness"] not in only:
+            continue
+        for task in cfg["tasks"]:
+            for rep in range(1, reps + 1):
+                yield planned_trial(cfg, pair, task, rep)
+
+
+def planned_trial(cfg: Mapping[str, Any], pair: Mapping[str, Any], task: Mapping[str, Any], rep: int) -> Planned:
+    """The trial of one matrix pair, one task and one repetition."""
+    hname, model = pair["harness"], pair["model"]
+    harness = cfg["harnesses"][hname]
+    price = cfg.get("prices", {}).get(pair.get("price", model))
+    return Planned(task, harness, hname, model, rep, runner_for(harness), price)
+
+
+def planned_trial_id(run_id: str, planned: Planned) -> str:
+    """The `trial_id` the trial will have in `trials.jsonl`: known before it runs, so resume can match it."""
+    target = Target(harness=planned.hname, harness_version=planned.runner.version(), model=planned.model, params={})
+    return trial_id(run_id, planned.task["id"], target.target_id, planned.rep)
+```
+
+`hbench/execution.py`:
+
+```python
+"""Process execution: the sandbox wrapper, the env file, `run_proc` and the steps of a trial.
+
+Part of the engine: with `hbench/workspace.py` it is the only code that starts processes (ADR 0007 section 2).
+"""
+
+import contextlib
+import os
+import signal
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+
+from hbench import textsafe
+from hbench.graders.base import RunStep
+from hbench.sandboxes import SandboxError, SandboxSession
+
+
+def wrap(session: SandboxSession, argv: list[str], env_file: Path) -> list[str]:
+    """The command that runs `argv` in the trial's sandbox. Every command that executes agent or task code goes
+    through here."""
+    return session.argv(argv, env_file)
+
+
+# Host-specific values that would break a container (host PATH, home, user, temp dir).
+# The sandbox image provides its own.
+HOST_ONLY_ENV = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR"}
+
+
+def write_env_file(env: Mapping[str, str], path: Path) -> None:
+    """Docker --env-file format; 0600; deleted after the run."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        for k, v in env.items():
+            if k not in HOST_ONLY_ENV and "\n" not in v:
+                f.write(f"{k}={v}\n")
+
+
+def _kill_group(pgid: int) -> None:
+    """SIGKILL every process of the group. Its leader has not been reaped, so the group exists even if every
+    process in it has ended (a zombie leader is still a member)."""
+    os.killpg(pgid, signal.SIGKILL)
+
+
+def _wait_unreaped(pid: int, timeout: float) -> bool:
+    """Wait until the child `pid` has exited, without reaping it (`WNOWAIT`), so that its process group id stays
+    reserved until the caller has killed the group. False when `timeout` seconds pass first."""
+    deadline = time.monotonic() + timeout
+    while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def run_proc(argv: list[str], cwd: Path | None, env: Mapping[str, str], timeout: float) -> tuple[int, bool, str, str]:
+    """Run argv without a shell; return (rc, timed_out, stdout, stderr).
+
+    The command is the leader of its own session, and its whole process group is killed when it ends or times out, so
+    nothing the agent forked into the background survives into grading (ADR 0010). Output goes to private temp files,
+    not pipes: a background child that still holds stdout cannot keep this call waiting. A process that leaves the
+    group with `setsid` is out of reach; only a container (`end_step`) stops that."""
+    with (
+        tempfile.TemporaryFile("w+", errors="replace") as out_file,
+        tempfile.TemporaryFile("w+", errors="replace") as err_file,
+    ):
+        proc = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out_file, stderr=err_file, start_new_session=True
+        )
+        try:
+            timed_out = not _wait_unreaped(proc.pid, timeout)
+        finally:
+            # The leader is not reaped yet, so its pid cannot name another process group: kill, then reap. The group
+            # can be gone only if `waitid` failed because someone else reaped the leader; that error must not be
+            # replaced by a lookup error.
+            with contextlib.suppress(ProcessLookupError):
+                _kill_group(proc.pid)
+            status = proc.wait()
+        rc = -1 if timed_out else status
+        out_file.seek(0)
+        err_file.seek(0)
+        return rc, timed_out, out_file.read(), err_file.read()
+
+
+def run_step(
+    session: SandboxSession,
+    command: str,
+    env: Mapping[str, str],
+    timeout: float,
+    log_path: Path,
+    workdir: Path,
+    env_file: Path,
+    secrets: Iterable[str],
+    lost: list[str] | None = None,
+) -> tuple[int, bool, str, str]:
+    """Run a setup or grader command in the sandbox wrapper and write its redacted log (stdout, then stderr).
+    Returns `(rc, timed_out, stdout, stderr)`, both redacted and kept apart: a score is only read from stdout.
+    When the sandbox cannot end the step (its container is not shown to be gone), the reason goes to `lost`; without
+    a `lost` list it raises `SandboxError`."""
+    write_env_file(env, env_file)
+    try:
+        rc, to, out, err = run_proc(wrap(session, ["sh", "-c", command], env_file), workdir, env, timeout)
+    finally:
+        env_file.unlink(missing_ok=True)
+        end_step_or_record(session, lost)
+    out, err = textsafe.redact(out, secrets), textsafe.redact(err, secrets)
+    log_path.write_text(out + "\n--- stderr ---\n" + err)
+    return rc, to, out, err
+
+
+def end_step_or_record(session: SandboxSession, lost: list[str] | None) -> None:
+    """End the step of the session. A failure (a container that cannot be shown to be gone) is recorded in `lost`
+    and printed, so the engine can fail the trial closed; without a `lost` list it is raised."""
+    try:
+        session.end_step()
+    except SandboxError as e:
+        if lost is None:
+            raise
+        print(f"warning: {e}")
+        lost.append(str(e))
+
+
+def destroy_or_warn(session: SandboxSession, what: str) -> None:
+    """Destroy the session at the end of a trial. The verdict is already decided, so a container that cannot be
+    removed is a warning."""
+    try:
+        session.destroy()
+    except SandboxError as e:
+        print(f"warning: could not remove the sandbox of {what}: {e}")
+
+
+def step_runner(
+    session: SandboxSession,
+    logs_dir: Path,
+    tag: str,
+    workdir: Path,
+    env_file: Path,
+    secrets: Iterable[str],
+    env: Mapping[str, str],
+    lost: list[str] | None = None,
+) -> Callable[[str], RunStep]:
+    """`run_for(prefix)` for `grade_trial`: a `RunStep` that goes through `run_step` (sandbox wrapper, env allowlist,
+    redacted log named `<tag>.<prefix><log name>.log` in `logs_dir`)."""
+    secret_list = list(secrets)
+
+    def run_for(prefix: str) -> RunStep:
+        def run(command: str, timeout: int, log_name: str) -> tuple[int, bool, str, str]:
+            log = logs_dir / f"{tag}.{prefix}{textsafe.safe(log_name)}.log"
+            return run_step(session, command, env, timeout, log, workdir, env_file, secret_list, lost)
+
+        return run
+
+    return run_for
+```
+
+`hbench/grading.py`:
+
+```python
+"""Grading of a finished workdir: the graders of a task, their redacted logs and the failures of the judge."""
+
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+from hbench import textsafe
+from hbench.core.models import GraderResult, TerminationReason
+from hbench.graders import Change, GradeContext, GradePlan, compose
+from hbench.graders.base import LogStep, RunStep, discard_log
+from hbench.judge import Judge, JudgeError, JudgeVerdict, Rubric
+
+
+MAX_GRADER_LOG_CHARS = 100_000  # one write of a grader log, after redaction
+
+
+def grader_logger(logs_dir: Path, tag: str, secrets: Iterable[str]) -> Callable[[str], LogStep]:
+    """`log_for(stem)` for `grade_trial`: a `LogStep` that appends redacted text to `<tag>.<stem>.log` in `logs_dir`.
+    The file starts empty for each trial. This is the only place a judge's `reason` is ever written."""
+    secret_list = list(secrets)
+
+    def log_for(stem: str) -> LogStep:
+        path = logs_dir / f"{tag}.{textsafe.safe(stem)}.log"
+        path.unlink(missing_ok=True)
+
+        def log(text: str) -> None:
+            clean = textsafe.redact(
+                text, secret_list
+            )  # redact the whole text first, then cut: no secret is cut in half
+            if len(clean) > MAX_GRADER_LOG_CHARS:
+                clean = clean[:MAX_GRADER_LOG_CHARS] + "\n[log cut]\n"
+            with path.open("a") as f:
+                f.write(clean)
+
+        return log
+
+    return log_for
+
+
+def note_judge_failure(infra: list[TerminationReason]) -> None:
+    if TerminationReason.GRADER_ERROR not in infra:
+        infra.append(TerminationReason.GRADER_ERROR)
+
+
+class _JudgeWatch:
+    """A judge that reports its `JudgeError`s to `infra`, also when the grader that asked handles them itself."""
+
+    def __init__(self, judge: Judge, infra: list[TerminationReason]) -> None:
+        self.model = judge.model
+        self._judge = judge
+        self._infra = infra
+
+    def score(self, rubric: Rubric, artifact: str) -> JudgeVerdict:
+        try:
+            return self._judge.score(rubric, artifact)
+        except JudgeError:
+            note_judge_failure(self._infra)
+            raise
+
+
+def grade_trial(
+    plan: GradePlan,
+    task: Mapping[str, Any],
+    base: Path,
+    workdir: Path,
+    changes: tuple[Change, ...],
+    run_for: Callable[[str], RunStep],
+    judge: Judge | None = None,
+    log_for: Callable[[str], LogStep] | None = None,
+    infra: list[TerminationReason] | None = None,
+) -> tuple[bool, list[GraderResult]]:
+    """Run the task's graders over the finished workdir and compose them: `(passed, results)`.
+
+    `run_for(prefix)` gives a grader its `run`: the engine's `run_step`, with log names starting at `prefix`.
+    `log_for(stem)` gives it a redacted log file (none: the text is dropped) and `judge` the LLM judge of the run.
+    A grader that raises fails (only its exception type is printed, since the message may hold agent output).
+    When the judge fails (`JudgeError`, also the one a grader handles itself) and `infra` is given, `GRADER_ERROR` is
+    appended to it: the grader is still counted as failed, but the trial is the infrastructure's, not the agent's."""
+    results = []
+    if infra is not None and judge is not None:
+        judge = _JudgeWatch(judge, infra)
+    for index, grader in enumerate(plan.graders):
+        prefix = "" if grader.name == "hidden_tests" else f"grader-{index}-"
+        ctx = GradeContext(
+            workdir=workdir,
+            task=task,
+            base=base,
+            changes=changes,
+            run=run_for(prefix),
+            log=log_for(f"grader-{index}-{grader.name}") if log_for else discard_log,
+            judge=judge,
+        )
+        try:
+            results.append(grader.grade(ctx))
+        except Exception as e:
+            if infra is not None and isinstance(e, JudgeError):
+                note_judge_failure(infra)
+            print(f"warning: grader {grader.name} failed with {type(e).__name__}; counted as failed")
+            results.append(GraderResult(grader=grader.name, grader_version=grader.version, passed=False, score=0.0))
+    passed, _ = compose(results, plan.mode, plan.weights, plan.threshold)
+    return passed, results
+```
+
+`hbench/attempt.py`:
+
+```python
+"""Attempt execution: one pass from a fresh workdir to the grading verdict.
+
+The order is the defense: workdir, setup, baseline in a git dir outside the workdir, snapshot of the protected paths,
+the change of the workdir, capture of the changes, restore, grading. `run` changes the workdir with an agent
+(`AgentRun`); `suite validate --run` copies the task's solution (`CopySolution`). Retries, the heartbeat thread and
+the records belong to the caller. Part of the engine, which it does not import.
+"""
+
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from hbench import execution, textsafe, workspace
+from hbench.core.models import GraderResult, TerminationReason
+from hbench.graders import GradePlan
+from hbench.grading import grade_trial, grader_logger
+from hbench.judge import Judge
+from hbench.runners import empty_usage
+from hbench.runners.base import HarnessRunner
+from hbench.safe_copy import safe_copy_into
+from hbench.sandboxes import Sandbox, SandboxSession
+
+
+class Alteration(Protocol):
+    """What changes the workdir between the baseline and the grading."""
+
+    def prepare(self, workdir: Path) -> None:
+        """Runs after the setup command and before the baseline."""
+        ...
+
+    def apply(self, session: SandboxSession, workdir: Path, env_file: Path, lost: list[str] | None) -> None:
+        """Change the workdir."""
+        ...
+
+    def audit(self, baseline: workspace.Baseline) -> None:
+        """Keep a record of the changes, before the protected paths are restored."""
+        ...
+
+
+@dataclass
+class AgentRun:
+    """The agent of a trial. What it did stays here, also when the sandbox fails half way."""
+
+    runner: HarnessRunner
+    command: list[str]
+    env: Mapping[str, str]
+    timeout: float
+    logs_dir: Path
+    tag: str
+    secrets: Sequence[str]
+    beat: Callable[[str], None]
+    started: float = field(default_factory=time.time)
+    wall: float | None = None
+    rc: int | None = None
+    timed_out: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    usage: dict[str, Any] = field(default_factory=empty_usage)
+    parse_ok: bool = False
+
+    def prepare(self, workdir: Path) -> None:
+        self.runner.prepare(workdir)
+
+    def apply(self, session: SandboxSession, workdir: Path, env_file: Path, lost: list[str] | None) -> None:
+        print(f"run   {self.tag}", flush=True)
+        self.beat("agent")
+        self.started = time.time()
+        execution.write_env_file(self.env, env_file)
+        try:
+            self.rc, self.timed_out, self.stdout, self.stderr = execution.run_proc(
+                execution.wrap(session, self.command, env_file), workdir, self.env, self.timeout
+            )
+        finally:
+            env_file.unlink(missing_ok=True)
+            # the agent's container must be gone before anything reads the workdir
+            execution.end_step_or_record(session, lost)
+        self.wall = time.time() - self.started
+        (self.logs_dir / f"{self.tag}.agent.jsonl").write_text(textsafe.redact(self.stdout, self.secrets))
+        (self.logs_dir / f"{self.tag}.agent.stderr").write_text(textsafe.redact(self.stderr, self.secrets))
+        parsed = self.runner.parse_usage(self.stdout)
+        self.parse_ok = parsed is not None
+        self.usage = parsed or empty_usage()
+
+    def audit(self, baseline: workspace.Baseline) -> None:
+        workspace.save_diff(baseline, self.logs_dir / f"{self.tag}.diff", secrets=self.secrets)
+
+
+@dataclass(frozen=True)
+class CopySolution:
+    """The files of a task's solution copied over the repo in place of an agent; None leaves the repo untouched."""
+
+    solution: Path | None
+
+    def prepare(self, workdir: Path) -> None:
+        pass
+
+    def apply(self, session: SandboxSession, workdir: Path, env_file: Path, lost: list[str] | None) -> None:
+        if self.solution is not None:
+            # never through a link the repo left in the workdir
+            safe_copy_into(self.solution, workdir, ignore=workspace.PYCACHE)
+
+    def audit(self, baseline: workspace.Baseline) -> None:
+        pass
+
+
+@dataclass(frozen=True)
+class AttemptRequest:
+    """Everything one attempt needs, already resolved by the caller."""
+
+    task: Mapping[str, Any]
+    base: Path
+    tag: str
+    """Names the workdir, the git dir, the env file and the logs."""
+    session_name: str
+    sandbox: Sandbox
+    work_root: Path
+    git_root: Path
+    logs_dir: Path
+    env: Mapping[str, str]
+    """The environment of the setup and grader commands."""
+    secrets: Sequence[str]
+    grade_plan: GradePlan
+    make_judge: Callable[[], Judge | None]
+    snapshot_dir: Callable[[], Path]
+    """Makes the empty dir, outside the workdir, for the protected paths."""
+    destroy: Callable[[SandboxSession], None]
+    lost: list[str] | None
+    """Collects why a container could not be shown to be gone; None lets the `SandboxError` out."""
+    beat: Callable[[str], None]
+
+    @property
+    def workdir(self) -> Path:
+        return self.work_root / self.tag
+
+
+@dataclass(frozen=True)
+class AttemptVerdict:
+    passed: bool = False
+    grader_results: list[GraderResult] = field(default_factory=list)
+    infra: list[TerminationReason] = field(default_factory=list)
+    """What the grading reports as the infrastructure's fault."""
+
+
+def run_attempt(request: AttemptRequest, change: Alteration) -> AttemptVerdict:
+    """One attempt. The workdir is left for the caller; the sandbox session is always destroyed."""
+    task, tag, workdir, lost = request.task, request.tag, request.workdir, request.lost
+    request.beat("setup")
+    if workdir.exists():
+        workspace.rmtree_inside(workdir, request.work_root)  # a leftover of an earlier attempt
+    workspace.prepare_workdir(task, request.base, workdir)
+    env_file = request.work_root / f".{tag}.env"
+    env_file.unlink(missing_ok=True)  # the env file of a killed run holds secrets
+    passed = False
+    grader_results: list[GraderResult] = []
+    infra: list[TerminationReason] = []
+    session = request.sandbox.create(workdir, request.session_name)
+    try:
+        run_for = execution.step_runner(
+            session, request.logs_dir, tag, workdir, env_file, request.secrets, request.env, lost
+        )
+        if task.get("setup"):
+            run_for("")(task["setup"], task.get("setup_timeout", 900), "setup")
+        change.prepare(workdir)
+        git_dir = request.git_root / f"{tag}.git"
+        baseline = workspace.make_baseline(workdir, git_dir)
+        snap = request.snapshot_dir()
+        workspace.snapshot_protected(task, workdir, snap)
+        change.apply(session, workdir, env_file, lost)
+        # Captured before the protected paths are restored: an edit there must still count as a change.
+        changes = workspace.UNKNOWN_CHANGES if lost else workspace.collect_changes(baseline)
+        change.audit(baseline)
+        workspace.rmtree_inside(git_dir, request.git_root)
+        workspace.restore_protected(task, workdir, snap)
+        workspace.rmtree_inside(snap, request.work_root)
+        request.beat("grade")
+        judge = request.make_judge()
+        if not lost:  # a container that may still write to the workdir is never graded
+            passed, grader_results = grade_trial(
+                request.grade_plan,
+                task,
+                request.base,
+                workdir,
+                changes,
+                run_for,
+                judge,
+                grader_logger(request.logs_dir, tag, request.secrets),
+                infra,
+            )
+        passed = passed and not lost  # also when it was a grader's own container
+    finally:
+        request.destroy(session)
+    return AttemptVerdict(passed, grader_results, infra)
+```
+
+`hbench/workspace.py`:
+
+```python
+"""Workdir integrity: fresh copy of the task repo, hardened git, baseline, protected paths and the diff.
+
+Part of the engine: it starts git processes on the host (ADR 0007 section 2). Nothing here runs agent or task code.
+"""
+
+import functools
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from hbench.graders import Change
+from hbench.textsafe import redact, safe
+
+# Stale bytecode in a task source must not reach the workdir (a diff of the agent's work would show it).
+PYCACHE = shutil.ignore_patterns("__pycache__")
+
+
+def git_bin() -> str:
+    """Absolute path of the git executable; exits with a clear message when it is missing."""
+    return shutil.which("git") or sys.exit("git not found on PATH")
+
+
+# `GIT_ALLOW_PROTOCOL` of the clone of a task repo (defense in depth, behind the suite loader). A config task is the
+# user's own and may use any transport; a suite task is someone else's data and may only use `https`, so a suite can
+# never clone a private local repo (`file`) or use the user's SSH keys (`ssh`).
+CONFIG_GIT_PROTOCOLS = "https:ssh:file"
+SUITE_GIT_PROTOCOLS = "https"
+LOCAL_GIT_PROTOCOLS = "file"  # the clone from our own cache into the workdir
+
+
+def git(*args: str, cwd: Path | None = None, protocols: str = CONFIG_GIT_PROTOCOLS) -> None:
+    """Run git with only the transports in `protocols` allowed (`GIT_ALLOW_PROTOCOL`, so `ext::` is off too)."""
+    env = {**os.environ, "GIT_ALLOW_PROTOCOL": protocols}
+    subprocess.run(
+        [git_bin(), *args], cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True
+    )
+
+
+def is_git_source(src: str) -> bool:
+    return src.endswith(".git") or "://" in src or src.startswith("git@") or (Path(src) / ".git").exists()
+
+
+def prepare_workdir(task: Mapping[str, Any], base: Path, workdir: Path) -> None:
+    """Fresh copy of the task repo, without git history.
+
+    History is dropped on purpose: a clone at a pre-fix ref still holds the fix commit,
+    and the origin remote would point back into this repo."""
+    src = task["repo"]
+    if not re.match(r"^(\w+://|git@)", src) and not Path(src).is_absolute():
+        src = str((base / src).resolve())
+    if is_git_source(src):
+        cache = base / ".cache" / safe(task["id"])
+        if not cache.exists():
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            allowed = SUITE_GIT_PROTOCOLS if "suite" in task else CONFIG_GIT_PROTOCOLS
+            git("clone", "--quiet", "--", src, str(cache), protocols=allowed)
+        git("clone", "--quiet", "--local", "--", str(cache), str(workdir), protocols=LOCAL_GIT_PROTOCOLS)
+        if task.get("ref"):
+            git("-C", str(workdir), "checkout", "--quiet", "--detach", task["ref"])
+        shutil.rmtree(workdir / ".git")
+    else:
+        shutil.copytree(src, workdir, symlinks=True, ignore=PYCACHE)
+
+
+# Options of every git call on the agent's workdir, so nothing the agent leaves there can steer or hide the diff:
+# no replace refs, no ignore rules from any config, no fsmonitor, no hooks, no untracked cache.
+# Defense in depth: the baseline git dir is outside the workdir and its config is ours, so most of these are
+# already inert. They stay on because each one closes a way to hide a change or run a command on the host if the
+# first line of defense ever fails (a git dir moved into the workdir, a config written next to it, a new git default).
+GIT_HARDENING = (
+    "--no-replace-objects",
+    "-c",
+    "core.excludesFile=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.untrackedCache=false",
+)
+
+
+# Attributes the diff must not see. `info/attributes` in the baseline git dir has the highest precedence, so with this
+# line no `.gitattributes` in the workdir can change how a file is added or counted: `working-tree-encoding` would
+# make `git add` fail, `-diff` or `binary` would turn counts into `-`, `text`/`eol`/`ident`/`filter` would rewrite
+# the content. It works on every git version. Real binary detection (NUL bytes) is not affected.
+INFO_ATTRIBUTES = "* !text !eol !crlf !working-tree-encoding !filter !ident !diff !merge !export-subst\n"
+# The empty tree: with `--attr-source` git also ignores the workdir's `.gitattributes` (git 2.40 or newer).
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+MIN_GIT_FOR_ATTR_SOURCE = (2, 40)
+
+
+class GitError(Exception):
+    """A git call the diff depends on failed. Callers fail closed."""
+
+
+@functools.cache
+def git_version() -> tuple[int, int]:
+    """`(major, minor)` of the git on PATH."""
+    out = subprocess.run([git_bin(), "--version"], capture_output=True, text=True, check=True).stdout
+    match = re.search(r"(\d+)\.(\d+)", out)
+    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+def git_env(index_file: Path | str | None = None) -> dict[str, str]:
+    """Environment for the hardened git: PATH only, no user or system config, no inherited GIT_* variable.
+    `index_file` is the one thing added: a throwaway index for a diff."""
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        **({"GIT_INDEX_FILE": str(index_file)} if index_file else {}),
+    }
+
+
+def hardened_git(
+    git_dir: Path,
+    work_tree: Path,
+    *args: str,
+    check: bool = False,
+    timeout: float = 300,
+    index_file: Path | str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run git against the baseline `git_dir` (outside the workdir) and the agent's `work_tree`.
+
+    The workdir's own `.git` (config, `info/exclude`, index flags, replace refs) is never read: the agent controls
+    it, and its config could run commands on the host (`core.fsmonitor`, `filter.*`, `diff.*.textconv`). Its
+    `.gitattributes` files are ignored too (`info/attributes` of the git dir, see `make_baseline`)."""
+    # Defense in depth: `info/attributes` already outranks the workdir's `.gitattributes`. On git 2.40 or newer
+    # `--attr-source` with the empty tree adds a second layer, in case that file is ever missing or changed.
+    attr_source = [f"--attr-source={EMPTY_TREE}"] if git_version() >= MIN_GIT_FOR_ATTR_SOURCE else []
+    return subprocess.run(
+        [
+            git_bin(),
+            f"--git-dir={git_dir}",
+            f"--work-tree={work_tree}",
+            *attr_source,
+            *GIT_HARDENING,
+            *args,
+        ],
+        cwd=work_tree,
+        env=git_env(index_file),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=check,
+        timeout=timeout,
+    )
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """The state the agent starts from: a git dir outside the workdir, the workdir and the baseline commit."""
+
+    git_dir: Path
+    workdir: Path
+    sha: str
+
+
+def write_info_attributes(git_dir: Path | str) -> None:
+    """Write `INFO_ATTRIBUTES` to `<git_dir>/info/attributes`, before the first `git add`."""
+    info = Path(git_dir) / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "attributes").write_text(INFO_ATTRIBUTES)
+
+
+def make_baseline(workdir: Path, git_dir: Path) -> Baseline:
+    """Single commit with the state the agent starts from (after setup), in a git dir outside the workdir.
+    Ignore rules do not apply, so files a `.gitignore` lists are part of the baseline too."""
+    ident = ["-c", "user.name=harness-bench", "-c", "user.email=bench@localhost", "-c", "commit.gpgsign=false"]
+    hardened_git(git_dir, workdir, "init", "--quiet", "-b", "main", check=True)
+    try:
+        write_info_attributes(git_dir)
+    except OSError:
+        pass  # `staged_diff` checks the file before every diff and fails closed when it is missing
+    hardened_git(git_dir, workdir, "add", "-A", "--force", check=True)
+    hardened_git(git_dir, workdir, *ident, "commit", "--quiet", "--allow-empty", "-m", "baseline", check=True)
+    sha = hardened_git(git_dir, workdir, "rev-parse", "HEAD", check=True).stdout.strip()
+    return Baseline(git_dir=Path(git_dir), workdir=Path(workdir), sha=sha)
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
+
+
+def snapshot_protected(task: Mapping[str, Any], workdir: Path, snap: Path) -> None:
+    """Copy protected paths out of the workdir before the agent runs. The snapshot lives
+    outside the workdir, so moving git refs or deleting .git cannot alter it."""
+    for rel in task.get("protected_paths", []):
+        src, dst = workdir / rel, snap / rel
+        if src.is_dir() and not src.is_symlink():
+            shutil.copytree(src, dst, symlinks=True)
+        elif src.exists() or src.is_symlink():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def restore_protected(task: Mapping[str, Any], workdir: Path, snap: Path) -> None:
+    """Undo agent edits to test infrastructure: put back the snapshot of each protected
+    path and delete anything the agent added there."""
+    for rel in task.get("protected_paths", []):
+        target, saved = workdir / rel, snap / rel
+        _remove(target)
+        if saved.is_dir() and not saved.is_symlink():
+            shutil.copytree(saved, target, symlinks=True)
+        elif saved.exists() or saved.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(saved, target, follow_symlinks=False)
+
+
+def staged_diff(baseline: Baseline, *flags: str) -> subprocess.CompletedProcess[str]:
+    """`git diff --cached` of everything in the workdir (new files and ignored files included) against baseline.
+
+    Every call builds a fresh index from the baseline commit, so flags kept in a stored index (`skip-worktree`,
+    `assume-unchanged`) have no effect. Raises `GitError` when git cannot read the baseline or add the workdir:
+    a diff without those files would compare the baseline with itself and show no change at all."""
+    try:
+        attributes_ok = (baseline.git_dir / "info" / "attributes").read_text() == INFO_ATTRIBUTES
+    except OSError:
+        attributes_ok = False
+    if not attributes_ok:
+        raise GitError("git diff failed: info/attributes of the baseline git dir is missing or changed")
+    with tempfile.TemporaryDirectory(prefix="harness-bench-index-") as tmp:
+        index = Path(tmp) / "index"
+        git_dir, workdir = baseline.git_dir, baseline.workdir
+        # Defense in depth: `add` into the fresh index would do, this also checks that the baseline sha exists.
+        read = hardened_git(git_dir, workdir, "read-tree", baseline.sha, index_file=index)
+        if read.returncode != 0:
+            raise GitError(f"git diff failed: {read.stderr.strip()}")
+        added = hardened_git(git_dir, workdir, "add", "-A", "--force", index_file=index)
+        if added.returncode != 0:
+            raise GitError(f"git add failed: {added.stderr.strip()}")
+        # Defense in depth: the config is ours, so no external diff or textconv is set; these refuse one anyway.
+        return hardened_git(
+            git_dir,
+            workdir,
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            *flags,
+            baseline.sha,
+            index_file=index,
+        )
+
+
+def nested_git_entries(workdir: Path) -> list[str]:
+    """Paths (relative to the workdir) of every `.git` file, directory or link inside it. After the agent ran there
+    should be none: `git add` would treat such a directory as a repository and hide what it holds."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(workdir):
+        found += [str((Path(dirpath) / n).relative_to(workdir)) for n in (*dirnames, *filenames) if n == ".git"]
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+    return sorted(found)
+
+
+def save_diff(baseline: Baseline, path: Path, limit: int = 2_000_000, secrets: Iterable[str] = ()) -> None:
+    """Everything the agent changed vs baseline, including new files (for audit). A diff that cannot be built is
+    reported in the file (stderr redacted with `secrets`), never left empty."""
+    nested = nested_git_entries(baseline.workdir)
+    note = (
+        f"nested .git: {', '.join(nested)} (changes inside them are not shown; counted as unknown)\n" if nested else ""
+    )
+    try:
+        p = staged_diff(baseline, "--stat", "--patch")
+        text = p.stdout if p.returncode == 0 else f"git diff failed:\n{p.stderr}"
+    except (GitError, subprocess.SubprocessError, OSError) as e:
+        text = f"{e}" if isinstance(e, GitError) else f"git diff failed: {e}"
+    text = redact(note + text, secrets)
+    path.write_text(text[:limit] + ("\n[truncated]" if len(text) > limit else ""))
+
+
+# A path outside the workdir: `diff_constraints` treats it as forbidden, so an unreadable diff fails closed.
+UNKNOWN_CHANGES = (Change(path="../unknown-changes", added=0, deleted=0),)
+
+
+# What a binary file counts as: more than any `max_changed_lines`. Git prints `-` for it and gives no line count, so
+# fail closed; counting it as 0 would let the agent dodge the limit with a blob.
+BINARY_LINES = 10**9
+
+
+def parse_numstat(text: str) -> tuple[Change, ...]:
+    """Changes from `git diff --numstat -z --no-renames` output. A binary file (`-`) counts as `BINARY_LINES`."""
+    changes = []
+    for record in text.split("\0"):
+        if not record:
+            continue
+        added, deleted, path = record.split("\t", 2)
+        # A binary file prints `-\t-`: `deleted` stays 0 and `added` carries the whole (huge) count.
+        changes.append(
+            Change(
+                path=path,
+                added=int(added) if added.isdigit() else BINARY_LINES,
+                deleted=int(deleted) if deleted.isdigit() else 0,
+            )
+        )
+    return tuple(changes)
+
+
+def collect_changes(baseline: Baseline) -> tuple[Change, ...]:
+    """What the agent changed vs baseline as `Change`s (renames show as a delete and an add), for the graders.
+    Fails closed with `UNKNOWN_CHANGES` when the diff is unreadable (git cannot add a file, git is too old) or the
+    agent left a `.git` in the workdir."""
+    if nested_git_entries(baseline.workdir):
+        return UNKNOWN_CHANGES
+    try:
+        p = staged_diff(baseline, "--numstat", "-z", "--no-renames")
+        return parse_numstat(p.stdout) if p.returncode == 0 else UNKNOWN_CHANGES
+    except (GitError, subprocess.SubprocessError, OSError, ValueError):
+        return UNKNOWN_CHANGES
+
+
+def rmtree_inside(path: Path | str, root: Path | str) -> None:
+    path, root = Path(path).resolve(), Path(root).resolve()
+    if path == root or not path.is_relative_to(root):
+        raise RuntimeError(f"refusing to delete {path}: outside {root}")
+    shutil.rmtree(path, ignore_errors=True)
+```
+
 `hbench/api.py`:
 
 ```python
@@ -8593,6 +9039,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from hbench import config as configuration
+from hbench import errors, planning
 from hbench.core.models import RunInfo, TrialResult, TrialSpec
 from hbench.profiles import apply_litellm_profile
 from hbench.results import ResumeError, RunWriter, read_run, trial_lock
@@ -8648,10 +9096,11 @@ def _exits_as(error: type[ApiError]) -> Iterator[None]:
 
 def config_from(raw: Mapping[str, Any], base: Path) -> Config:
     """The `Config` of an already parsed config file living in `base`."""
-    engine = _engine()
-    with _exits_as(ConfigError):
-        expanded: Mapping[str, Any] = engine.expand_suites(raw, base)
-        engine.validate_config(expanded)
+    try:
+        expanded = configuration.expand_suites(raw, base)
+        configuration.validate_and_warn(expanded)
+    except errors.ConfigError as e:
+        raise ConfigError(str(e)) from None
     return Config(cfg=expanded, base=base)
 
 
@@ -8678,8 +9127,7 @@ def _reps(config: Config, reps: int | None) -> int:
 
 
 def _config_hash(config: Config) -> str:
-    result: str = _engine().config_hash(config.cfg)
-    return result
+    return configuration.config_hash(config.cfg)
 
 
 def start_run(config: Config, *, only: Sequence[str] | None = None, reps: int | None = None) -> RunInfo:
@@ -8720,18 +9168,17 @@ def plan(
     sha = _config_hash(config)
     if run.config_sha256 != sha:
         raise RunError(f"the config changed since run {run.run_id} started; use the config it started with")
-    engine = _engine()
     return [
         TrialSpec(
             run_id=run.run_id,
-            trial_id=engine.planned_trial_id(run.run_id, planned),
+            trial_id=planning.planned_trial_id(run.run_id, planned),
             task_id=planned.task["id"],
             harness=planned.hname,
             model=planned.model,
             rep=planned.rep,
             config_sha256=sha,
         )
-        for planned in engine.planned_trials(config.cfg, only, count)
+        for planned in planning.planned_trials(config.cfg, only, count)
     ]
 
 
@@ -8747,10 +9194,10 @@ def parse_spec(text: str) -> TrialSpec:
         raise SpecError(f"not a valid trial spec: {e}") from e
 
 
-def _resolve(config: Config, spec: TrialSpec) -> Any:
-    """The engine's planned trial that `spec` names. Raises `SpecError` unless the config hash, the task, the harness,
+def _resolve(config: Config, spec: TrialSpec) -> planning.Planned:
+    """The planned trial that `spec` names. Raises `SpecError` unless the config hash, the task, the harness,
     the pair and the recomputed `trial_id` all agree with this config. Reads no file."""
-    engine, cfg = _engine(), config.cfg
+    cfg = config.cfg
     if spec.config_sha256 != _config_hash(config):
         raise SpecError("config_sha256 is not the hash of this config: the worker must use the config of the plan")
     task = next((t for t in cfg["tasks"] if t["id"] == spec.task_id), None)
@@ -8761,8 +9208,8 @@ def _resolve(config: Config, spec: TrialSpec) -> Any:
     pair = next((p for p in cfg["matrix"] if (p["harness"], p["model"]) == (spec.harness, spec.model)), None)
     if pair is None:
         raise SpecError(f"{spec.harness!r} with model {spec.model!r} is not a pair of the matrix")
-    planned = engine.planned_trial(cfg, pair, task, spec.rep)
-    if engine.planned_trial_id(spec.run_id, planned) != spec.trial_id:
+    planned = planning.planned_trial(cfg, pair, task, spec.rep)
+    if planning.planned_trial_id(spec.run_id, planned) != spec.trial_id:
         raise SpecError("trial_id is not the one this config gives the trial")
     return planned
 
@@ -8772,7 +9219,7 @@ def _recorded(trials: Sequence[TrialResult], spec: TrialSpec) -> TrialResult | N
     return next((t for t in trials if t.trial_id == spec.trial_id and t.scored), None)
 
 
-def _check_in_plan(config: Config, spec: TrialSpec, planned: Any, info: RunInfo) -> None:
+def _check_in_plan(config: Config, spec: TrialSpec, planned: planning.Planned, info: RunInfo) -> None:
     """The trial must belong to the run: its target is one of the run's targets (`--only` left the others out) and its
     repetition is within the reps the run planned (a run of an older version did not record them: the config's)."""
     target = (spec.harness, planned.runner.version(), spec.model)
@@ -8862,10 +9309,13 @@ from types import ModuleType
 from typing import Any
 
 from hbench import api, decide
+from hbench import config as configuration
 from hbench.calibration import calibrate, calibration_status, read_labels, write_calibration
 from hbench.core.models import RunInfo, TrialResult
 from hbench.core.schema import schema_document
 from hbench.doctor import run_checks
+from hbench.env import spend_key_vars
+from hbench.errors import ConfigError, exit_on_config_error
 from hbench.importers import ImportRequest, run_import
 from hbench.judge import JudgeError
 from hbench.profiles import apply_litellm_profile
@@ -8874,6 +9324,7 @@ from hbench.results import ResumeError, read_run
 from hbench.sinks.feed import SinkFeed
 from hbench.stats import DEFAULT_NOISE_MARGIN_PP
 from hbench.suites import Suite, SuiteError, load_suite, suite_label, suite_tasks
+from hbench.textsafe import redact
 
 MAX_SPEC_BYTES = 64 * 1024  # a spec is a few hundred bytes; a bigger input is not one
 
@@ -9158,12 +9609,13 @@ def _suite_validate(dirs: list[Path], cfg: dict[str, Any], base: Path, run: bool
     for path in dirs:
         try:
             suite = load_suite(path)
-            engine.validate_config({**cfg, "harnesses": cfg.get("harnesses", {}), "tasks": suite_tasks(suite)})
+            checked = {**cfg, "harnesses": cfg.get("harnesses", {}), "tasks": suite_tasks(suite)}
+            configuration.validate_and_warn(checked)
         except SuiteError as e:
             print(f"FAIL  {e}")
             ok = False
-        except SystemExit as e:  # `validate_config` exits with a message
-            print(f"FAIL  {path}: {e.code}")
+        except ConfigError as e:
+            print(f"FAIL  {path}: {e}")
             ok = False
         else:
             count = len(suite.tasks)
@@ -9263,7 +9715,6 @@ def _doctor(args: argparse.Namespace) -> None:
 
 def _export(args: argparse.Namespace) -> None:
     """`export`: send `run.json` and `trials.jsonl` of a finished or interrupted run to the sinks of the config."""
-    engine = _engine()
     cfg_path = Path(args.config).resolve()
     try:
         cfg: dict[str, Any] = json.loads(cfg_path.read_text())
@@ -9277,11 +9728,12 @@ def _export(args: argparse.Namespace) -> None:
     if run_dir.name != info.run_id:
         sys.exit(f"export: {run_dir} is not the directory of run {info.run_id}")
     # The trace file of the otlp sink lives in the run directory, wherever the config says output goes.
-    sinks = engine.make_sinks(dict(cfg, output_dir=str(run_dir.parent)), cfg_path.parent)
+    with exit_on_config_error():
+        sinks = configuration.make_sinks(dict(cfg, output_dir=str(run_dir.parent)), cfg_path.parent)
     if not sinks:
         sys.exit("export: the config has no sinks")
-    secrets = [os.environ.get(v, "") for v in engine.spend_key_vars(cfg)]
-    feed = SinkFeed(sinks, lambda message: print(engine.redact(message, secrets), file=sys.stderr))
+    secrets = [os.environ.get(v, "") for v in spend_key_vars(cfg)]
+    feed = SinkFeed(sinks, lambda message: print(redact(message, secrets), file=sys.stderr))
     feed.open(info)
     for trial in trials:
         feed.write(trial)
@@ -10259,7 +10711,7 @@ python3 -m hbench suite validate [--config C] PATH...       # static checks and 
 python3 -m hbench suite validate --run --allow-unsandboxed PATH...
 ```
 
-`--run` is the behavioral check: for every task the graders must **fail** on the untouched repo and **pass** once `solution` is copied in. It runs repo and test code, so it goes through the same engine path as `run` (workdir outside the repo, `wrap()`, env allowlist, redacted logs) and follows the same sandbox rule: set `sandbox.prefix` in a `--config`, or pass `--allow-unsandboxed` inside a disposable VM. One line per task: `ok`, `trivially passing` or `solution fails`; the exit code is 1 when any task is not ok.
+`--run` is the behavioral check: for every task the graders must **fail** on the untouched repo and **pass** once `solution` is copied in. It runs repo and test code, so it goes through the same engine path as `run` (workdir outside the repo, `wrap()`, env allowlist, redacted logs) and follows the same sandbox rule: set `sandbox.prefix` in a `--config`, or pass `--allow-unsandboxed` inside a disposable VM. One line per task: `ok`, `trivially passing`, `solution fails` or `container lost` (a container could not be shown to be gone, so the task fails and the other tasks are still checked); the exit code is 1 when any task is not ok. A sandbox that cannot be removed at the end is only a warning.
 
 The report adds `## By suite kind` (solved/runs per pair for each kind) when the trials come from more than one kind, and a warning for every regression task a non-null pair did not solve. Without suites the report does not change.
 
@@ -10286,7 +10738,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "fizzbuzz/repo",
       "prompt": "The function fizzbuzz in fizzbuzz.py has bugs. Fix it so fizzbuzz(n) returns 'Fizz' for multiples of 3, 'Buzz' for multiples of 5, 'FizzBuzz' for multiples of both, and str(n) otherwise. Do not ask questions.",
       "hidden_tests": "fizzbuzz/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden.py",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "fizzbuzz/solution",
       "protected_paths": [],
       "tags": [
@@ -10319,7 +10771,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "dependency-upgrade/repo",
       "prompt": "The vendored library under vendor/tinytable was upgraded to 2.0 and inventory.py no longer works with it. Read vendor/tinytable/CHANGELOG.md and migrate inventory.py to the new API without changing the text it produces. Do not edit anything under vendor/. Do not ask questions.",
       "hidden_tests": "dependency-upgrade/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden_upgrade.py",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_upgrade'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "dependency-upgrade/solution",
       "protected_paths": [
         "vendor"
@@ -10340,7 +10792,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "path-traversal-fix/repo",
       "prompt": "archive_tools/extract.py unpacks uploaded zip archives, but a crafted archive can make it write files outside the destination directory (CWE-22, \"zip slip\"). Fix extract_all so that, when any member would be written outside dest, it raises UnsafeArchiveError before writing anything, and archives with safe members still extract as before. Do not ask questions.",
       "hidden_tests": "path-traversal-fix/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden_traversal.py",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_traversal'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "path-traversal-fix/solution",
       "protected_paths": [
         "tests"
@@ -10361,7 +10813,7 @@ python3 -m hbench suite validate --run --allow-unsandboxed suites/regression sui
       "repo": "extract-function/repo",
       "prompt": "render_invoice in invoice.py mixes the invoice layout with the discount rules. Extract the discount calculation into a module-level function discount_amount(subtotal: Decimal, code: str | None) -> Decimal that returns the amount to take off, and make render_invoice call it. The output of render_invoice must not change; the tests in tests/ must keep passing. Do not ask questions.",
       "hidden_tests": "extract-function/hidden_tests",
-      "test": "python3 -m unittest -q test_hidden_extract.py tests.test_invoice",
+      "test": "out=$(python3 -P -c \"import sys, unittest; sys.path.append('.'); unittest.main(module=None, argv=['t', 'test_hidden_extract', 'tests.test_invoice'])\" 2>&1) && printf '%s\\n' \"$out\" | grep -qx OK",
       "solution": "extract-function/solution",
       "protected_paths": [
         "tests"
@@ -10437,6 +10889,13 @@ suites/examples-capability/path-traversal-fix/repo/tests/__init__.py
 suites/examples-capability/path-traversal-fix/repo/tests/test_extract.py
 suites/examples-capability/path-traversal-fix/solution/archive_tools/extract.py
 suites/examples-capability/suite.json
+suites/examples-more/duration-parser/hidden_tests/test_hidden_duration.py
+suites/examples-more/duration-parser/repo/durations.py
+suites/examples-more/duration-parser/solution/durations.py
+suites/examples-more/pagination-bug/hidden_tests/test_hidden_pagination.py
+suites/examples-more/pagination-bug/repo/paginate.py
+suites/examples-more/pagination-bug/solution/paginate.py
+suites/examples-more/suite.json
 suites/regression/fizzbuzz/hidden_tests/test_hidden.py
 suites/regression/fizzbuzz/repo/fizzbuzz.py
 suites/regression/fizzbuzz/solution/fizzbuzz.py
@@ -10508,7 +10967,8 @@ sys.path.insert(0, str(ROOT))
 import fake_collector  # noqa: E402
 import fake_litellm  # noqa: E402
 import fixtures  # noqa: E402
-import harness_bench as hb  # noqa: E402
+from hbench import net as hbnet  # noqa: E402
+from hbench.errors import ConfigError  # noqa: E402
 from hbench.sinks import otlp as hb_otlp  # noqa: E402
 
 PY = fixtures.PY
@@ -11172,9 +11632,9 @@ def main() -> None:
             ("http://litellm.example.com", False),
         ):
             try:
-                hb.check_litellm_url(url)
+                hbnet.check_litellm_url(url)
                 passed = True
-            except SystemExit:
+            except ConfigError:
                 passed = False
             check(passed == ok, f"url policy: {url} {'allowed' if ok else 'blocked'}")
         print("\nPASS")
@@ -11909,6 +12369,7 @@ from typing import Any
 
 import fixtures  # noqa: F401  (puts the repo root on sys.path)
 import harness_bench as hb
+from hbench import env as hbenv
 from hbench.runners import Usage
 
 
@@ -11944,7 +12405,7 @@ class JsonLinesTests(unittest.TestCase):
 
 class ExpandEnvTests(unittest.TestCase):
     def test_unset_variable_expands_to_empty_string(self) -> None:
-        self.assertEqual(hb.expand_env("a-${HB_SURELY_UNSET_VAR}-b"), "a--b")
+        self.assertEqual(hbenv.expand_env("a-${HB_SURELY_UNSET_VAR}-b"), "a--b")
 
 
 class ClaudeParserTests(unittest.TestCase):
@@ -12212,7 +12673,14 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench.errors import ConfigError
+from hbench import workspace
+from hbench import execution
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import env as hbenv
+from hbench import net as hbnet
+from hbench import textsafe
 from hbench.graders import Change
 from hbench.graders.diff_constraints import DiffConstraintsGrader
 
@@ -12232,12 +12700,12 @@ def base_config(**overrides: Any) -> dict[str, Any]:
 
 class ValidateConfigTests(unittest.TestCase):
     def assert_rejected(self, cfg: dict[str, Any], fragment: str) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.validate_config(cfg)
-        self.assertIn(fragment, str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(cfg)
+        self.assertIn(fragment, str(cm.exception))
 
     def test_valid_config_passes(self) -> None:
-        hb.validate_config(base_config())
+        hbconfig.validate_config(base_config())
 
     def test_task_id_with_separator_is_rejected(self) -> None:
         cfg = base_config(tasks=[dict(fixtures.fizzbuzz_task(), id="a/b")])
@@ -12245,7 +12713,7 @@ class ValidateConfigTests(unittest.TestCase):
 
     def test_a_suite_task_id_is_the_suite_name_and_the_task_id(self) -> None:
         cfg = base_config(tasks=[dict(fixtures.fizzbuzz_task(), id="demo/fizz", suite="demo")])
-        hb.validate_config(cfg)
+        hbconfig.validate_config(cfg)
 
     def test_a_suite_task_id_with_a_bad_shape_is_rejected(self) -> None:
         for task_id in ("demo", "demo/a/b", "demo/", "/fizz", ".x/fizz", "demo/.fizz", "demo/a b"):
@@ -12276,17 +12744,14 @@ class ValidateConfigTests(unittest.TestCase):
     def test_hidden_tests_without_a_hidden_tests_grader_warns(self) -> None:
         cfg = base_config()
         cfg["tasks"][0]["graders"] = [{"type": "command", "command": "true"}]
-        with fixtures.quiet() as out:
-            hb.validate_config(cfg)
-        self.assertIn("task fizzbuzz sets 'hidden_tests'", out.getvalue())
+        warnings = hbconfig.validate_config(cfg)
+        self.assertIn("task fizzbuzz sets 'hidden_tests'", "".join(warnings))
 
     def test_hidden_tests_with_the_grader_or_the_default_graders_does_not_warn(self) -> None:
         cfg = base_config()
-        with fixtures.quiet() as out:
-            hb.validate_config(cfg)
-            cfg["tasks"][0]["graders"] = [{"type": "hidden_tests"}, {"type": "command", "command": "true"}]
-            hb.validate_config(cfg)
-        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(hbconfig.validate_config(cfg), [])
+        cfg["tasks"][0]["graders"] = [{"type": "hidden_tests"}, {"type": "command", "command": "true"}]
+        self.assertEqual(hbconfig.validate_config(cfg), [])
 
     def test_harness_name_with_space_is_rejected(self) -> None:
         cfg = base_config()
@@ -12299,8 +12764,8 @@ class ValidateConfigTests(unittest.TestCase):
     def test_report_knobs_in_range_are_accepted(self) -> None:
         for key, value in (("recommend_within_pp", 0), ("recommend_within_pp", 100), ("target_ci_width", 0.5)):
             with self.subTest(key=key, value=value):
-                hb.validate_config(base_config(**{key: value}))
-        hb.validate_config(base_config(target_ci_width=1))
+                hbconfig.validate_config(base_config(**{key: value}))
+        hbconfig.validate_config(base_config(target_ci_width=1))
 
     def test_report_knobs_out_of_range_or_not_numbers_are_rejected(self) -> None:
         bad = (
@@ -12329,13 +12794,13 @@ class ValidateConfigTests(unittest.TestCase):
 
 class SafeNameAndRedactTests(unittest.TestCase):
     def test_safe_replaces_separators_and_strips_leading_dots(self) -> None:
-        self.assertEqual(hb.safe("../a/b c"), "_a_b_c")
+        self.assertEqual(textsafe.safe("../a/b c"), "_a_b_c")
 
     def test_safe_never_returns_empty(self) -> None:
-        self.assertEqual(hb.safe("..."), "_")
+        self.assertEqual(textsafe.safe("..."), "_")
 
     def test_redact_hides_long_secrets_only(self) -> None:
-        text = hb.redact("value=hunter2-hunter2 short=abc", ["hunter2-hunter2", "abc", ""])
+        text = textsafe.redact("value=hunter2-hunter2 short=abc", ["hunter2-hunter2", "abc", ""])
         self.assertEqual(text, "value=***REDACTED*** short=abc")
 
 
@@ -12345,7 +12810,7 @@ class BaseEnvTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.update(HB_PASS="1", HB_SECRET="2", SPEND="3")
-        env = hb.base_env({"env_passthrough": ["HB_PASS", "HB_MISSING"], "litellm": {"api_key": "${SPEND}"}})
+        env = hbenv.base_env({"env_passthrough": ["HB_PASS", "HB_MISSING"], "litellm": {"api_key": "${SPEND}"}})
         self.assertEqual(("HB_PASS" in env, "HB_SECRET" in env, "SPEND" in env), (True, False, False))
 
     def test_spend_key_is_removed_even_when_allowlisted(self) -> None:
@@ -12353,7 +12818,7 @@ class BaseEnvTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ["TZ"] = "UTC"
-        env = hb.base_env({"litellm": {"api_key": "${TZ}"}})
+        env = hbenv.base_env({"litellm": {"api_key": "${TZ}"}})
         self.assertNotIn("TZ", env)
 
 
@@ -12362,50 +12827,50 @@ class RmtreeInsideTests(unittest.TestCase):
         root = fixtures.tmpdir(self)
         child = root / "child"
         child.mkdir()
-        hb.rmtree_inside(child, root)
+        workspace.rmtree_inside(child, root)
         self.assertFalse(child.exists())
 
     def test_refuses_the_root_itself(self) -> None:
         root = fixtures.tmpdir(self)
         with self.assertRaises(RuntimeError):
-            hb.rmtree_inside(root, root)
+            workspace.rmtree_inside(root, root)
         self.assertTrue(root.exists())
 
     def test_refuses_a_path_outside_root(self) -> None:
         root, other = fixtures.tmpdir(self), fixtures.tmpdir(self)
         with self.assertRaises(RuntimeError):
-            hb.rmtree_inside(other, root)
+            workspace.rmtree_inside(other, root)
         self.assertTrue(other.exists())
 
 
 class WrapTests(unittest.TestCase):
     def test_without_a_sandbox_returns_argv_unchanged(self) -> None:
         session = hb.make_sandbox({}).create(Path("/w"), "t")
-        self.assertEqual(hb.wrap(session, ["a", "b"], Path("/e")), ["a", "b"])
+        self.assertEqual(execution.wrap(session, ["a", "b"], Path("/e")), ["a", "b"])
 
     def test_prefix_is_formatted_and_prepended(self) -> None:
         cfg = {"sandbox": {"prefix": ["box", "--env-file", "{env_file}", "-v", "{workdir}:/w"]}}
         session = hb.make_sandbox(cfg).create(Path("/w"), "t")
-        self.assertEqual(hb.wrap(session, ["a"], Path("/e")), ["box", "--env-file", "/e", "-v", "/w:/w", "a"])
+        self.assertEqual(execution.wrap(session, ["a"], Path("/e")), ["box", "--env-file", "/e", "-v", "/w:/w", "a"])
 
 
 class WriteEnvFileTests(unittest.TestCase):
     def test_file_is_private_and_skips_host_only_and_multiline_values(self) -> None:
         path = fixtures.tmpdir(self) / "env"
-        hb.write_env_file({"A": "1", "PATH": "/bin", "B": "x\ny", "HOME": "/h"}, path)
+        execution.write_env_file({"A": "1", "PATH": "/bin", "B": "x\ny", "HOME": "/h"}, path)
         self.assertEqual((path.read_text(), path.stat().st_mode & 0o777), ("A=1\n", 0o600))
 
 
 class RunProcTests(unittest.TestCase):
     def test_returns_exit_code_and_streams(self) -> None:
         code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
-        rc, timed_out, out, err = hb.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 30)
+        rc, timed_out, out, err = execution.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 30)
         self.assertEqual((rc, timed_out, out.strip(), err.strip()), (3, False, "out", "err"))
 
     def test_timeout_is_reported_with_partial_output(self) -> None:
         # The child flushes a readiness line before sleeping; 5 s leaves room for slow interpreter start-up.
         code = "import sys, time; print('partial', flush=True); print('e', file=sys.stderr, flush=True); time.sleep(60)"
-        rc, timed_out, out, err = hb.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 5)
+        rc, timed_out, out, err = execution.run_proc([fixtures.PY, "-c", code], None, os.environ.copy(), 5)
         self.assertEqual((rc, timed_out, out.strip(), err.strip()), (-1, True, "partial", "e"))
 
 
@@ -12433,7 +12898,7 @@ class ProcessGroupTests(unittest.TestCase):
     def test_a_background_process_does_not_outlive_the_command_nor_hold_it_up(self) -> None:
         marker = fixtures.tmpdir(self) / "bg.txt"
         started = time.time()
-        rc, timed_out, _, _ = hb.run_proc(
+        rc, timed_out, _, _ = execution.run_proc(
             [fixtures.PY, "-c", BACKGROUND_LEADER, str(marker), "exit"], None, os.environ.copy(), 25
         )
         self.assertEqual((rc, timed_out), (0, False))
@@ -12443,7 +12908,7 @@ class ProcessGroupTests(unittest.TestCase):
     def test_a_leader_reaped_by_someone_else_raises_that_error_not_a_lookup_error(self) -> None:
         with mock.patch.object(os, "waitid", side_effect=ChildProcessError(10, "No child processes")):
             with self.assertRaises(ChildProcessError):
-                hb.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
+                execution.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
 
     def test_the_original_error_survives_when_the_group_is_gone_too(self) -> None:
         with (
@@ -12451,11 +12916,11 @@ class ProcessGroupTests(unittest.TestCase):
             mock.patch.object(os, "killpg", side_effect=ProcessLookupError),
         ):
             with self.assertRaises(ChildProcessError):
-                hb.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
+                execution.run_proc([fixtures.PY, "-c", "pass"], None, os.environ.copy(), 30)
 
     def test_a_timeout_kills_the_whole_process_group(self) -> None:
         marker = fixtures.tmpdir(self) / "bg.txt"
-        rc, timed_out, _, _ = hb.run_proc(
+        rc, timed_out, _, _ = execution.run_proc(
             [fixtures.PY, "-c", BACKGROUND_LEADER, str(marker), "sleep"], None, os.environ.copy(), 5
         )
         self.assertEqual((rc, timed_out), (-1, True))
@@ -12533,21 +12998,21 @@ class PrepareWorkdirTests(unittest.TestCase):
         base = fixtures.tmpdir(self)
         (base / "repo").mkdir()
         (base / "repo" / "a.txt").write_text("a")
-        hb.prepare_workdir({"id": "t", "repo": "repo"}, base, base / "work")
+        workspace.prepare_workdir({"id": "t", "repo": "repo"}, base, base / "work")
         self.assertEqual((base / "work" / "a.txt").read_text(), "a")
 
     def test_git_source_is_checked_out_at_ref_without_history(self) -> None:
         base = fixtures.tmpdir(self)
         repo, old = self.make_git_repo(base)
-        hb.prepare_workdir({"id": "t", "repo": str(repo), "ref": old}, base, base / "work")
+        workspace.prepare_workdir({"id": "t", "repo": str(repo), "ref": old}, base, base / "work")
         self.assertEqual(((base / "work" / "f.txt").read_text(), (base / "work" / ".git").exists()), ("old", False))
 
     def test_git_source_without_ref_uses_head_and_reuses_cache(self) -> None:
         base = fixtures.tmpdir(self)
         repo, _ = self.make_git_repo(base)
         task = {"id": "t", "repo": str(repo)}
-        hb.prepare_workdir(task, base, base / "w1")
-        hb.prepare_workdir(task, base, base / "w2")
+        workspace.prepare_workdir(task, base, base / "w1")
+        workspace.prepare_workdir(task, base, base / "w2")
         self.assertEqual((base / "w2" / "f.txt").read_text(), "new")
 
     def test_a_config_task_may_clone_a_local_repo_and_a_suite_task_may_not(self) -> None:
@@ -12555,10 +13020,10 @@ class PrepareWorkdirTests(unittest.TestCase):
         git itself refuses `file`, `ssh` and the rest. The cache to workdir clone is ours, so it may use `file`."""
         base = fixtures.tmpdir(self)
         repo, _ = self.make_git_repo(base)
-        hb.prepare_workdir({"id": "t", "repo": str(repo)}, base, base / "w1")
+        workspace.prepare_workdir({"id": "t", "repo": str(repo)}, base, base / "w1")
         suite_task = {"id": "demo/t", "suite": "demo", "repo": str(repo)}
         with self.assertRaises(subprocess.CalledProcessError) as cm:
-            hb.prepare_workdir(suite_task, base, base / "w2")
+            workspace.prepare_workdir(suite_task, base, base / "w2")
         self.assertIn("not allowed", cm.exception.stderr)
 
     def test_the_allowed_protocols_follow_the_task_source(self) -> None:
@@ -12570,9 +13035,11 @@ class PrepareWorkdirTests(unittest.TestCase):
             Path(args[-1]).mkdir(parents=True)
             (Path(args[-1]) / ".git").mkdir()
 
-        with mock.patch.object(hb, "git", fake_git):
-            hb.prepare_workdir({"id": "c", "repo": "https://example.com/x.git"}, base, base / "w1")
-            hb.prepare_workdir({"id": "s/c", "suite": "s", "repo": "https://example.com/x.git"}, base, base / "w2")
+        with mock.patch.object(workspace, "git", fake_git):
+            workspace.prepare_workdir({"id": "c", "repo": "https://example.com/x.git"}, base, base / "w1")
+            workspace.prepare_workdir(
+                {"id": "s/c", "suite": "s", "repo": "https://example.com/x.git"}, base, base / "w2"
+            )
         self.assertEqual(
             calls,
             [
@@ -12585,24 +13052,24 @@ class PrepareWorkdirTests(unittest.TestCase):
 
     def test_is_git_source_recognises_urls_and_ssh(self) -> None:
         self.assertEqual(
-            [hb.is_git_source(s) for s in ("a.git", "https://x/y", "git@h:r", "plain")], [True] * 3 + [False]
+            [workspace.is_git_source(s) for s in ("a.git", "https://x/y", "git@h:r", "plain")], [True] * 3 + [False]
         )
 
 
 class GitBinTests(unittest.TestCase):
     def test_resolves_the_git_executable(self) -> None:
         with mock.patch("shutil.which", return_value="/usr/bin/git"):
-            self.assertEqual(hb.git_bin(), "/usr/bin/git")
+            self.assertEqual(workspace.git_bin(), "/usr/bin/git")
 
     def test_exits_when_git_is_missing(self) -> None:
         with mock.patch("shutil.which", return_value=None), self.assertRaises(SystemExit) as cm:
-            hb.git_bin()
+            workspace.git_bin()
         self.assertEqual(cm.exception.code, "git not found on PATH")
 
 
-def baseline_of(test: unittest.TestCase, work: Path) -> hb.Baseline:
+def baseline_of(test: unittest.TestCase, work: Path) -> workspace.Baseline:
     """Baseline of `work` whose git dir lives outside it, like the engine's."""
-    baseline: hb.Baseline = hb.make_baseline(work, fixtures.tmpdir(test) / "baseline.git")
+    baseline: workspace.Baseline = workspace.make_baseline(work, fixtures.tmpdir(test) / "baseline.git")
     return baseline
 
 
@@ -12630,7 +13097,7 @@ class MakeBaselineTests(unittest.TestCase):
         (work / "secret.txt").write_text("s\n")
         baseline = baseline_of(self, work)
         (work / "secret.txt").write_text("changed\n")
-        self.assertEqual([c.path for c in hb.collect_changes(baseline)], ["secret.txt"])
+        self.assertEqual([c.path for c in workspace.collect_changes(baseline)], ["secret.txt"])
 
 
 class RunStepTests(unittest.TestCase):
@@ -12638,7 +13105,9 @@ class RunStepTests(unittest.TestCase):
         work, log = fixtures.tmpdir(self), fixtures.tmpdir(self) / "step.log"
         script = "echo out-supersecret1; echo err-supersecret1 >&2; exit 3"
         session = hb.make_sandbox({}).create(work, "t")
-        step = hb.run_step(session, script, dict(os.environ), 30, log, work, work.parent / "env", ["supersecret1"])
+        step = execution.run_step(
+            session, script, dict(os.environ), 30, log, work, work.parent / "env", ["supersecret1"]
+        )
         self.assertEqual(step, (3, False, "out-***REDACTED***\n", "err-***REDACTED***\n"))
         self.assertEqual(log.read_text(), "out-***REDACTED***\n\n--- stderr ---\nerr-***REDACTED***\n")
 
@@ -12646,7 +13115,7 @@ class RunStepTests(unittest.TestCase):
 class HardenedGitTests(unittest.TestCase):
     def test_no_inherited_git_variable_reaches_git(self) -> None:
         with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent", "GIT_CONFIG_COUNT": "1"}):
-            env = hb.git_env()
+            env = workspace.git_env()
         self.assertEqual(
             (sorted(k for k in env if k.startswith("GIT_")), env["GIT_CONFIG_GLOBAL"], env["GIT_CONFIG_NOSYSTEM"]),
             (["GIT_ATTR_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"], "/dev/null", "1"),
@@ -12658,9 +13127,9 @@ class HardenedGitTests(unittest.TestCase):
         baseline = baseline_of(self, work)
         (work / "a.txt").write_text("b\n")
         (work / "b.txt").write_text("c\n")
-        hb.staged_diff(baseline)  # stage the edits, then make the baseline commit "contain" them
-        tree = hb.hardened_git(baseline.git_dir, work, "write-tree", check=True).stdout.strip()
-        other = hb.hardened_git(baseline.git_dir, work, *GIT_ID, "commit-tree", "-m", "x", tree, check=True)
+        workspace.staged_diff(baseline)  # stage the edits, then make the baseline commit "contain" them
+        tree = workspace.hardened_git(baseline.git_dir, work, "write-tree", check=True).stdout.strip()
+        other = workspace.hardened_git(baseline.git_dir, work, *GIT_ID, "commit-tree", "-m", "x", tree, check=True)
         subprocess.run(
             [
                 "git",
@@ -12671,7 +13140,7 @@ class HardenedGitTests(unittest.TestCase):
             ],
             check=True,
         )
-        self.assertEqual(sorted(c.path for c in hb.collect_changes(baseline)), ["a.txt", "b.txt"])
+        self.assertEqual(sorted(c.path for c in workspace.collect_changes(baseline)), ["a.txt", "b.txt"])
 
     def test_the_users_global_config_and_excludes_cannot_hide_a_file(self) -> None:
         home = fixtures.tmpdir(self)
@@ -12682,7 +13151,7 @@ class HardenedGitTests(unittest.TestCase):
         baseline = baseline_of(self, work)
         (work / "conftest.py").write_text("evil\n")
         with mock.patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home)}):
-            self.assertEqual([c.path for c in hb.collect_changes(baseline)], ["conftest.py"])
+            self.assertEqual([c.path for c in workspace.collect_changes(baseline)], ["conftest.py"])
 
 
 class SaveDiffTests(unittest.TestCase):
@@ -12692,7 +13161,7 @@ class SaveDiffTests(unittest.TestCase):
         baseline = baseline_of(self, work)
         (work / "a.txt").write_text("changed")
         (work / "new.txt").write_text("n")
-        hb.save_diff(baseline, out)
+        workspace.save_diff(baseline, out)
         text = out.read_text()
         self.assertIn("a.txt", text)
         self.assertIn("new.txt", text)
@@ -12700,7 +13169,7 @@ class SaveDiffTests(unittest.TestCase):
     def test_unknown_baseline_is_reported_in_the_diff_file(self) -> None:
         work, out = fixtures.tmpdir(self), fixtures.tmpdir(self) / "d.diff"
         (work / "a.txt").write_text("a")
-        hb.save_diff(dataclasses.replace(baseline_of(self, work), sha="0" * 40), out)
+        workspace.save_diff(dataclasses.replace(baseline_of(self, work), sha="0" * 40), out)
         self.assertIn("git diff failed", out.read_text())
 
     def test_a_git_that_cannot_run_is_reported_in_the_diff_file(self) -> None:
@@ -12708,13 +13177,13 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         for error in (OSError("no git"), subprocess.TimeoutExpired("git", 1)):
-            with mock.patch.object(hb, "staged_diff", side_effect=error):
-                hb.save_diff(baseline, out)
+            with mock.patch.object(workspace, "staged_diff", side_effect=error):
+                workspace.save_diff(baseline, out)
             self.assertIn("git diff failed", out.read_text())
 
     def test_directory_that_is_not_a_repo_is_reported_in_the_diff_file(self) -> None:
         out = fixtures.tmpdir(self) / "d.diff"
-        hb.save_diff(hb.Baseline(fixtures.tmpdir(self) / "none.git", fixtures.tmpdir(self), "abc"), out)
+        workspace.save_diff(workspace.Baseline(fixtures.tmpdir(self) / "none.git", fixtures.tmpdir(self), "abc"), out)
         self.assertIn("git diff failed", out.read_text())
 
     def test_long_diff_is_truncated(self) -> None:
@@ -12722,7 +13191,7 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         (work / "a.txt").write_text("b" * 1000)
-        hb.save_diff(baseline, out, limit=50)
+        workspace.save_diff(baseline, out, limit=50)
         self.assertTrue(out.read_text().endswith("[truncated]"))
 
     def test_a_non_utf8_patch_is_saved_not_raised(self) -> None:
@@ -12730,7 +13199,7 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         (work / "a.txt").write_bytes(b"caf\xe9\n")
-        hb.save_diff(baseline, out)
+        workspace.save_diff(baseline, out)
         self.assertIn("a.txt", out.read_text())
 
     def test_a_nested_git_directory_is_noted_in_the_audit_diff(self) -> None:
@@ -12738,12 +13207,12 @@ class SaveDiffTests(unittest.TestCase):
         (work / "a.txt").write_text("a")
         baseline = baseline_of(self, work)
         sh(work, "mkdir sub && cd sub && git init -q && echo x > f.txt")
-        hb.save_diff(baseline, out)
+        workspace.save_diff(baseline, out)
         self.assertIn("nested .git: sub/.git", out.read_text())
 
 
 class CollectChangesTests(unittest.TestCase):
-    def repo(self) -> tuple[Path, hb.Baseline]:
+    def repo(self) -> tuple[Path, workspace.Baseline]:
         work = fixtures.tmpdir(self)
         (work / "a.txt").write_text("1\n2\n")
         (work / "gone.txt").write_text("x\n")
@@ -12754,53 +13223,58 @@ class CollectChangesTests(unittest.TestCase):
         (work / "a.txt").write_text("1\nchanged\nmore\n")
         (work / "sub").mkdir()
         (work / "sub" / "new.txt").write_text("n\n")
-        got = {c.path: (c.added, c.deleted) for c in hb.collect_changes(baseline)}
+        got = {c.path: (c.added, c.deleted) for c in workspace.collect_changes(baseline)}
         self.assertEqual(got, {"a.txt": (2, 1), "sub/new.txt": (1, 0)})
 
     def test_a_rename_is_reported_as_a_delete_and_an_add(self) -> None:
         work, baseline = self.repo()
         (work / "gone.txt").rename(work / "moved.txt")
-        got = {c.path: (c.added, c.deleted) for c in hb.collect_changes(baseline)}
+        got = {c.path: (c.added, c.deleted) for c in workspace.collect_changes(baseline)}
         self.assertEqual(got, {"gone.txt": (0, 1), "moved.txt": (1, 0)})
 
     def test_a_binary_file_counts_as_more_than_any_line_limit(self) -> None:
         work, baseline = self.repo()
         (work / "blob.bin").write_bytes(b"\x00\x01\x02")
         self.assertEqual(
-            [(c.path, c.added, c.deleted) for c in hb.collect_changes(baseline)], [("blob.bin", hb.BINARY_LINES, 0)]
+            [(c.path, c.added, c.deleted) for c in workspace.collect_changes(baseline)],
+            [("blob.bin", workspace.BINARY_LINES, 0)],
         )
-        self.assertTrue(DiffConstraintsGrader({"max_changed_lines": 10**6}).violations(hb.collect_changes(baseline)))
+        self.assertTrue(
+            DiffConstraintsGrader({"max_changed_lines": 10**6}).violations(workspace.collect_changes(baseline))
+        )
 
     def test_a_path_with_a_newline_stays_one_path(self) -> None:
         work, baseline = self.repo()
         (work / "a\nb.txt").write_text("x\n")
-        self.assertEqual([c.path for c in hb.collect_changes(baseline)], ["a\nb.txt"])
+        self.assertEqual([c.path for c in workspace.collect_changes(baseline)], ["a\nb.txt"])
 
     def test_a_git_that_cannot_run_fails_closed(self) -> None:
         _, baseline = self.repo()
         for error in (OSError("no git"), subprocess.TimeoutExpired("git", 1)):
-            with mock.patch.object(hb, "staged_diff", side_effect=error):
-                self.assertEqual(hb.collect_changes(baseline), hb.UNKNOWN_CHANGES)
+            with mock.patch.object(workspace, "staged_diff", side_effect=error):
+                self.assertEqual(workspace.collect_changes(baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_path_with_a_tab_stays_one_path(self) -> None:
         work, baseline = self.repo()
         (work / "a\tb.txt").write_text("x\n")
-        self.assertEqual([(c.path, c.added) for c in hb.collect_changes(baseline)], [("a\tb.txt", 1)])
+        self.assertEqual([(c.path, c.added) for c in workspace.collect_changes(baseline)], [("a\tb.txt", 1)])
         self.assertEqual(
-            hb.parse_numstat("1\t2\ta\tb\tc.txt\0-\t-\tbin\0"),
-            (Change("a\tb\tc.txt", 1, 2), Change("bin", hb.BINARY_LINES, 0)),
+            workspace.parse_numstat("1\t2\ta\tb\tc.txt\0-\t-\tbin\0"),
+            (Change("a\tb\tc.txt", 1, 2), Change("bin", workspace.BINARY_LINES, 0)),
         )
 
     def test_no_changes_gives_an_empty_tuple(self) -> None:
         _, baseline = self.repo()
-        self.assertEqual(hb.collect_changes(baseline), ())
+        self.assertEqual(workspace.collect_changes(baseline), ())
 
     def test_an_unreadable_diff_fails_closed_with_a_path_outside_the_workdir(self) -> None:
         work, baseline = self.repo()
-        self.assertEqual(hb.collect_changes(dataclasses.replace(baseline, sha="0" * 40)), hb.UNKNOWN_CHANGES)
-        missing = hb.Baseline(fixtures.tmpdir(self) / "none.git", work, "abc")
-        self.assertEqual(hb.collect_changes(missing), hb.UNKNOWN_CHANGES)
-        self.assertTrue(hb.UNKNOWN_CHANGES[0].path.startswith("../"))
+        self.assertEqual(
+            workspace.collect_changes(dataclasses.replace(baseline, sha="0" * 40)), workspace.UNKNOWN_CHANGES
+        )
+        missing = workspace.Baseline(fixtures.tmpdir(self) / "none.git", work, "abc")
+        self.assertEqual(workspace.collect_changes(missing), workspace.UNKNOWN_CHANGES)
+        self.assertTrue(workspace.UNKNOWN_CHANGES[0].path.startswith("../"))
 
 
 class GitBypassTests(unittest.TestCase):
@@ -12814,11 +13288,11 @@ class GitBypassTests(unittest.TestCase):
         self.baseline = baseline_of(self, self.work)
 
     def paths(self) -> list[str]:
-        return sorted(c.path for c in hb.collect_changes(self.baseline))
+        return sorted(c.path for c in workspace.collect_changes(self.baseline))
 
     def forbidden_hit(self) -> bool:
         grader = DiffConstraintsGrader({"forbidden": ["tests/*", "conftest.py"]})
-        return bool(grader.violations(hb.collect_changes(self.baseline)))
+        return bool(grader.violations(workspace.collect_changes(self.baseline)))
 
     def test_hiding_tricks_through_an_agent_repo_still_fail_diff_constraints(self) -> None:
         # Every script is something the agent can run in its workdir. None touches the baseline git dir.
@@ -12857,15 +13331,15 @@ class GitBypassTests(unittest.TestCase):
 
     def test_a_nested_git_directory_fails_closed_and_cannot_hide_its_files(self) -> None:
         sh(self.work, "mkdir tests/vendored && cd tests/vendored && git init -q && echo evil > e.py")
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_nested_git_file_fails_closed(self) -> None:
         sh(self.work, "echo 'gitdir: /somewhere' > .git")
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_git_dir_symlink_fails_closed(self) -> None:
         sh(self.work, "mkdir -p a/b && ln -s /tmp a/b/.git")
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_the_workdir_git_config_is_never_read(self) -> None:
         marker = self.work.parent / f"{self.work.name}.marker"
@@ -12877,8 +13351,8 @@ class GitBypassTests(unittest.TestCase):
         )
         sh(self.work, script)
         # The low-level calls run git even though the nested repo makes `collect_changes` fail closed.
-        hb.staged_diff(self.baseline, "--numstat")
-        hb.staged_diff(self.baseline, "--stat", "--patch")
+        workspace.staged_diff(self.baseline, "--numstat")
+        workspace.staged_diff(self.baseline, "--stat", "--patch")
         self.assertFalse(marker.exists())
 
 
@@ -12894,7 +13368,7 @@ class AttributesAndFailuresTests(unittest.TestCase):
         self.grader = DiffConstraintsGrader({"forbidden": ["tests/*"], "max_changed_lines": 5})
 
     def paths(self) -> list[str]:
-        return sorted(c.path for c in hb.collect_changes(self.baseline))
+        return sorted(c.path for c in workspace.collect_changes(self.baseline))
 
     def test_a_working_tree_encoding_attribute_cannot_make_the_add_fail_open(self) -> None:
         sh(self.work, "printf '* working-tree-encoding=UTF-16\\n' > .gitattributes && echo y >> tests/test_a.py")
@@ -12907,7 +13381,7 @@ class AttributesAndFailuresTests(unittest.TestCase):
                     self.work,
                     f"printf '{attr}\\n' > .gitattributes && python3 -c \"open('src.py','w').write('l\\\\n'*100)\"",
                 )
-                changes = hb.collect_changes(self.baseline)
+                changes = workspace.collect_changes(self.baseline)
                 self.assertEqual(sum(c.added for c in changes if c.path == "src.py"), 100)
                 self.assertTrue(self.grader.violations(changes))
 
@@ -12915,47 +13389,49 @@ class AttributesAndFailuresTests(unittest.TestCase):
         sh(
             self.work, "echo y >> tests/test_a.py && git init -q sub && echo e > sub/e.py"
         )  # a nested repo without a commit: git add fails
-        with self.assertRaises(hb.GitError) as cm:
-            hb.staged_diff(self.baseline, "--stat")
+        with self.assertRaises(workspace.GitError) as cm:
+            workspace.staged_diff(self.baseline, "--stat")
         self.assertIn("git add failed", str(cm.exception))
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
 
     def test_a_failing_add_is_written_to_the_audit_diff_with_secrets_redacted(self) -> None:
         sh(self.work, "git init -q sub && echo e > sub/e.py")
         out = fixtures.tmpdir(self) / "d.diff"
-        with mock.patch.object(hb, "staged_diff", side_effect=hb.GitError("git add failed: token-0123456789")):
-            hb.save_diff(self.baseline, out, secrets=["token-0123456789"])
+        with mock.patch.object(
+            workspace, "staged_diff", side_effect=workspace.GitError("git add failed: token-0123456789")
+        ):
+            workspace.save_diff(self.baseline, out, secrets=["token-0123456789"])
         self.assertIn("git add failed: ***REDACTED***", out.read_text())
-        hb.save_diff(self.baseline, out)
+        workspace.save_diff(self.baseline, out)
         self.assertIn("git add failed", out.read_text())
 
     def test_an_unreadable_file_never_ends_as_no_changes(self) -> None:
         sh(self.work, "echo y >> tests/test_a.py && echo s > secret && chmod 000 secret")
         self.addCleanup(os.chmod, self.work / "secret", 0o600)
-        changes = hb.collect_changes(self.baseline)
-        self.assertTrue(changes == hb.UNKNOWN_CHANGES or "tests/test_a.py" in [c.path for c in changes])
+        changes = workspace.collect_changes(self.baseline)
+        self.assertTrue(changes == workspace.UNKNOWN_CHANGES or "tests/test_a.py" in [c.path for c in changes])
         self.assertTrue(self.grader.violations(changes))
 
     def test_an_unreadable_tracked_file_never_ends_as_no_changes(self) -> None:
         sh(self.work, "echo y >> tests/test_a.py && chmod 000 src.py")
         self.addCleanup(os.chmod, self.work / "src.py", 0o600)
-        self.assertTrue(self.grader.violations(hb.collect_changes(self.baseline)))
+        self.assertTrue(self.grader.violations(workspace.collect_changes(self.baseline)))
 
     def test_without_the_attributes_file_the_diff_fails_closed_and_says_so(self) -> None:
         sh(self.work, "echo y >> tests/test_a.py")
         out = fixtures.tmpdir(self) / "d.diff"
         (self.baseline.git_dir / "info" / "attributes").unlink()
-        self.assertEqual(hb.collect_changes(self.baseline), hb.UNKNOWN_CHANGES)
-        hb.save_diff(self.baseline, out)
+        self.assertEqual(workspace.collect_changes(self.baseline), workspace.UNKNOWN_CHANGES)
+        workspace.save_diff(self.baseline, out)
         self.assertIn("info/attributes", out.read_text())
 
     def test_a_baseline_that_could_not_write_the_attributes_file_fails_closed(self) -> None:
         work = fixtures.tmpdir(self)
         (work / "a.txt").write_text("a\n")
-        with mock.patch.object(hb, "write_info_attributes", side_effect=OSError("read-only")):
+        with mock.patch.object(workspace, "write_info_attributes", side_effect=OSError("read-only")):
             baseline = baseline_of(self, work)
         (work / "a.txt").write_text("edited\n")
-        self.assertEqual(hb.collect_changes(baseline), hb.UNKNOWN_CHANGES)
+        self.assertEqual(workspace.collect_changes(baseline), workspace.UNKNOWN_CHANGES)
 
     def test_the_attributes_file_hides_every_attribute_that_changes_how_a_file_is_added(self) -> None:
         (self.work / ".gitattributes").write_text("* filter=x diff=y text eol=crlf working-tree-encoding=UTF-16\n")
@@ -12982,14 +13458,14 @@ class AttributesWithoutAttrSourceTests(AttributesAndFailuresTests):
     """Every attribute test again on a git older than 2.40: `info/attributes` alone must hold."""
 
     def setUp(self) -> None:
-        patcher = mock.patch.object(hb, "git_version", return_value=(2, 34))
+        patcher = mock.patch.object(workspace, "git_version", return_value=(2, 34))
         patcher.start()
         self.addCleanup(patcher.stop)
         super().setUp()
 
     def test_the_attr_source_option_is_not_passed(self) -> None:
         with mock.patch.object(subprocess, "run") as run:
-            hb.hardened_git(self.work.parent, self.work, "status")
+            workspace.hardened_git(self.work.parent, self.work, "status")
         self.assertFalse(any(a.startswith("--attr-source") for a in run.call_args.args[0]))
 
     def test_a_filter_attribute_does_not_run_or_change_a_file(self) -> None:
@@ -12999,15 +13475,15 @@ class AttributesWithoutAttrSourceTests(AttributesAndFailuresTests):
 
 class GitVersionTests(unittest.TestCase):
     def test_git_version_is_read_once_from_git_version_output(self) -> None:
-        hb.git_version.cache_clear()
-        self.addCleanup(hb.git_version.cache_clear)
+        workspace.git_version.cache_clear()
+        self.addCleanup(workspace.git_version.cache_clear)
         fake = subprocess.CompletedProcess([], 0, stdout="git version 2.39.5 (Apple Git-154)\n")
         with mock.patch.object(subprocess, "run", return_value=fake) as run:
-            self.assertEqual((hb.git_version(), hb.git_version()), ((2, 39), (2, 39)))
+            self.assertEqual((workspace.git_version(), workspace.git_version()), ((2, 39), (2, 39)))
         self.assertEqual(run.call_count, 1)
-        hb.git_version.cache_clear()
+        workspace.git_version.cache_clear()
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="weird")):
-            self.assertEqual(hb.git_version(), (0, 0))
+            self.assertEqual(workspace.git_version(), (0, 0))
 
 
 class FreshIndexAndEnvTests(unittest.TestCase):
@@ -13024,24 +13500,24 @@ class FreshIndexAndEnvTests(unittest.TestCase):
         subprocess.run(["git", *git, "update-index", "--assume-unchanged", "ignored.txt"], check=True, cwd=self.work)
         (self.work / "a.txt").write_text("edited\n")
         (self.work / "ignored.txt").write_text("edited\n")
-        self.assertEqual(sorted(c.path for c in hb.collect_changes(self.baseline)), ["a.txt", "ignored.txt"])
+        self.assertEqual(sorted(c.path for c in workspace.collect_changes(self.baseline)), ["a.txt", "ignored.txt"])
 
     def test_a_diff_leaves_the_stored_index_untouched(self) -> None:
         stored = self.baseline.git_dir / "index"
         before = stored.read_bytes()
         (self.work / "a.txt").write_text("edited\n")
-        hb.collect_changes(self.baseline)
-        hb.save_diff(self.baseline, fixtures.tmpdir(self) / "d.diff")
+        workspace.collect_changes(self.baseline)
+        workspace.save_diff(self.baseline, fixtures.tmpdir(self) / "d.diff")
         self.assertEqual(stored.read_bytes(), before)
 
     def test_inherited_git_variables_do_not_change_the_result(self) -> None:
         (self.work / "a.txt").write_text("edited\n")
         env = {"GIT_DIR": "/nonexistent", "GIT_INDEX_FILE": "/nonexistent/index", "GIT_WORK_TREE": "/nonexistent"}
         with mock.patch.dict(os.environ, env):
-            self.assertEqual([c.path for c in hb.collect_changes(self.baseline)], ["a.txt"])
+            self.assertEqual([c.path for c in workspace.collect_changes(self.baseline)], ["a.txt"])
 
     def test_a_file_a_gitignore_listed_before_the_baseline_is_not_a_change(self) -> None:
-        self.assertEqual(hb.collect_changes(self.baseline), ())
+        self.assertEqual(workspace.collect_changes(self.baseline), ())
 
 
 class ProtectedPathTests(unittest.TestCase):
@@ -13054,11 +13530,11 @@ class ProtectedPathTests(unittest.TestCase):
         (self.work / "runner.py").write_text("orig")
 
     def test_restore_undoes_edits_additions_and_deletions(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "tests_dir" / "t.py").write_text("hacked")
         (self.work / "tests_dir" / "extra.py").write_text("planted")
         (self.work / "runner.py").unlink()
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         self.assertEqual(
             (
                 (self.work / "tests_dir" / "t.py").read_text(),
@@ -13069,41 +13545,41 @@ class ProtectedPathTests(unittest.TestCase):
         )
 
     def test_bytecode_the_agent_leaves_in_a_protected_directory_is_removed_on_restore(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "tests_dir" / "__pycache__").mkdir()
         (self.work / "tests_dir" / "__pycache__" / "t.cpython-312.pyc").write_bytes(b"poison")
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         self.assertEqual(sorted(p.name for p in (self.work / "tests_dir").iterdir()), ["t.py"])
 
     def test_path_replaced_by_a_symlink_is_restored_as_a_real_file(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "runner.py").unlink()
         (self.work / "runner.py").symlink_to("/etc/hostname")
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         runner = self.work / "runner.py"
         self.assertEqual((runner.is_symlink(), runner.read_text()), (False, "orig"))
 
     def test_path_absent_at_snapshot_time_is_removed_on_restore(self) -> None:
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         (self.work / "missing.txt").write_text("planted")
-        hb.restore_protected(self.TASK, self.work, self.snap)
+        workspace.restore_protected(self.TASK, self.work, self.snap)
         self.assertFalse((self.work / "missing.txt").exists())
 
     def test_symlinked_protected_path_is_snapshotted_as_a_link(self) -> None:
         (self.work / "runner.py").unlink()
         (self.work / "runner.py").symlink_to("target")
-        hb.snapshot_protected(self.TASK, self.work, self.snap)
+        workspace.snapshot_protected(self.TASK, self.work, self.snap)
         self.assertTrue((self.snap / "runner.py").is_symlink())
 
 
 class CheckLitellmUrlTests(unittest.TestCase):
     def test_https_and_localhost_http_are_allowed(self) -> None:
         for url in ("https://litellm.example.com", "http://localhost:4000", "http://127.0.0.1:1"):
-            hb.check_litellm_url(url)
+            hbnet.check_litellm_url(url)
 
     def test_plain_http_to_a_remote_host_is_rejected(self) -> None:
-        with self.assertRaises(SystemExit):
-            hb.check_litellm_url("http://litellm.example.com")
+        with self.assertRaises(ConfigError):
+            hbnet.check_litellm_url("http://litellm.example.com")
 
 
 if __name__ == "__main__":
@@ -13124,7 +13600,12 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench.errors import ConfigError
+from hbench import grading
+from hbench import execution
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import workspace
 from hbench.core.models import INFRA_REASONS, TerminationReason
 from hbench.judge import JudgeError
 from hbench.sandboxes import SandboxError
@@ -13166,7 +13647,7 @@ class CmdRunTests(RunTestCase):
         self.assertIn("No sandbox configured", str(cm.exception.code))
 
     def test_a_git_older_than_2_40_still_runs_with_the_attributes_file_alone(self) -> None:
-        with mock.patch.object(hb, "git_version", return_value=(2, 34)):
+        with mock.patch.object(workspace, "git_version", return_value=(2, 34)):
             fixtures.call_quiet(hb.cmd_run, args(only=["claude"]), self.cfg, self.base)
         self.assertEqual([r["passed"] for r in rows_of(self.base)], [True])
 
@@ -13546,7 +14027,7 @@ class RunTaskAttemptTests(unittest.TestCase):
 
     def attempt(self, task: dict[str, Any], solution: Path | None) -> bool:
         with fixtures.quiet():
-            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution)
+            return hb.run_task_attempt(self.cfg, task, self.base, self.work_root, self.git_root, "trial", solution, [])
 
     def test_a_solution_is_not_copied_through_a_symlink_the_repo_left_in_the_workdir(self) -> None:
         (self.repo / "esc").symlink_to("../..", target_is_directory=True)  # from the workdir: the dir above `work`
@@ -13589,7 +14070,8 @@ class SuiteVersionTests(unittest.TestCase):
 
     def test_the_hash_does_not_depend_on_where_the_suite_is_checked_out(self) -> None:
         self.assertEqual(
-            hb.suite_version_of([self.suite_task("/one/s")]), hb.suite_version_of([self.suite_task("/other/place/s")])
+            hbconfig.suite_version_of([self.suite_task("/one/s")]),
+            hbconfig.suite_version_of([self.suite_task("/other/place/s")]),
         )
 
     def test_the_hash_follows_which_directories_the_task_uses(self) -> None:
@@ -13597,12 +14079,12 @@ class SuiteVersionTests(unittest.TestCase):
         for key in ("repo", "hidden_tests", "solution"):
             with self.subTest(key=key):
                 b = self.suite_task("/one/s", **{key: f"/one/s/other/{key}"})
-                self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+                self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
     def test_a_git_url_repo_stays_in_the_hash(self) -> None:
         a = self.suite_task("/one/s", repo="https://example.com/x.git")
         b = self.suite_task("/one/s", repo="https://example.com/y.git")
-        self.assertNotEqual(hb.suite_version_of([a]), hb.suite_version_of([b]))
+        self.assertNotEqual(hbconfig.suite_version_of([a]), hbconfig.suite_version_of([b]))
 
 
 class ConfigTaskKeyTests(RunTestCase):
@@ -13617,8 +14099,8 @@ class ConfigTaskKeyTests(RunTestCase):
 
     def test_the_check_runs_without_a_suites_key_too(self) -> None:
         self.cfg["tasks"] = [dict(fixtures.fizzbuzz_task(), suite="x")]
-        with self.assertRaises(SystemExit):
-            hb.expand_suites(self.cfg, self.base)
+        with self.assertRaises(ConfigError):
+            hbconfig.expand_suites(self.cfg, self.base)
 
 
 class AggregateTests(unittest.TestCase):
@@ -13723,7 +14205,7 @@ class InfraRetryTests(RunTestCase):
             if lost is not None:
                 lost.append("the container could not be shown to be gone")
 
-        with mock.patch.object(hb, "end_step_or_record", container_not_gone):
+        with mock.patch.object(execution, "end_step_or_record", container_not_gone):
             (trial,) = self.run_with("rate-limit")
         self.assertEqual(self.agent_runs(), 1)
         self.assertNotIn("retry ", self.out)
@@ -13820,8 +14302,8 @@ class GradeTrialInfraTests(unittest.TestCase):
         judge.score.side_effect = JudgeError("x")
         plan = mock.Mock(graders=[Grader()], mode="all", weights=None, threshold=None)
         infra: list[TerminationReason] = []
-        with mock.patch.object(hb, "compose", return_value=(False, None)), fixtures.quiet():
-            passed, results = hb.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
+        with mock.patch.object(grading, "compose", return_value=(False, None)), fixtures.quiet():
+            passed, results = grading.grade_trial(plan, {}, Path("."), Path("."), (), mock.Mock(), judge, None, infra)
         self.assertEqual(
             (passed, [r.passed for r in results], infra), (False, [False], [TerminationReason.GRADER_ERROR])
         )
@@ -13851,6 +14333,8 @@ from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench.errors import ConfigError
+from hbench import config as hbconfig
 import harness_bench_litellm as hbl
 
 KEY = "k-test"
@@ -13985,9 +14469,9 @@ class ReconcileTests(ServerTestCase):
             with self.assertRaises(SystemExit, msg=repr(key)) as cm:
                 hb.cmd_reconcile(mock.Mock(), self.cfg, self.base)
             self.assertIn("litellm.api_key must name an environment variable", str(cm.exception.code))
-            with self.assertRaises(SystemExit, msg=repr(key)) as cm:
-                hb.validate_config(dict(fixtures.fake_config({}), litellm=self.cfg["litellm"]))
-            self.assertIn("litellm.api_key must name an environment variable", str(cm.exception.code))
+            with self.assertRaises(ConfigError, msg=repr(key)) as refused:
+                hbconfig.validate_config(dict(fixtures.fake_config({}), litellm=self.cfg["litellm"]))
+            self.assertIn("litellm.api_key must name an environment variable", str(refused.exception))
 
     def test_empty_key_exits(self) -> None:
         self.cfg["litellm"]["api_key"] = "${HB_SURELY_UNSET_VAR}"
@@ -15663,6 +16147,7 @@ from hbench.stats import (
     mcnemar_exact,
     mean_over_tasks,
     pareto_front,
+    percentile,
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
@@ -15762,6 +16247,23 @@ class McNemarTests(unittest.TestCase):
         self.assertEqual(mcnemar_exact(0, 0), 1.0)
 
 
+class PercentileTests(unittest.TestCase):
+    def test_the_nearest_rank_is_always_one_of_the_values(self) -> None:
+        values = [40.0, 10.0, 30.0, 20.0]
+        self.assertEqual((percentile(values, 0.5), percentile(values, 0.95)), (20.0, 40.0))
+
+    def test_p95_of_twenty_values_leaves_one_above(self) -> None:
+        self.assertEqual(percentile([float(n) for n in range(1, 21)], 0.95), 19.0)
+
+    def test_one_value_is_every_percentile(self) -> None:
+        self.assertEqual((percentile([7.0], 0.0), percentile([7.0], 1.0)), (7.0, 7.0))
+
+    def test_no_value_or_a_level_outside_zero_to_one_is_refused(self) -> None:
+        for values, level in (([], 0.5), ([1.0], 1.5), ([1.0], -0.1)):
+            with self.subTest(values=values, level=level), self.assertRaises(ValueError):
+                percentile(values, level)
+
+
 class ParetoTests(unittest.TestCase):
     def test_dominated_points_are_off_the_front(self) -> None:
         self.assertEqual(pareto_front([(1, 0.5), (2, 0.9), (3, 0.8), (1, 0.4)]), [True, True, False, False])
@@ -15853,6 +16355,7 @@ if __name__ == "__main__":
 import math
 import re
 import unittest
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15874,6 +16377,13 @@ from hbench.report import (
 from hbench.stats import pass_at_k, pass_hat_k, reps_for_ci_width, wilson_interval
 from test_core_models import target, trial, usage
 from test_golden import GOLDEN, mask_summary
+
+
+def known(value: float | None) -> float:
+    """Return a figure the test expects to be known."""
+    assert value is not None
+    return value
+
 
 NOW = datetime(2026, 11, 24, 12, 30)
 
@@ -15912,19 +16422,19 @@ class AggregateTests(unittest.TestCase):
         }
         (entry,) = aggregate(trials_from_rows([row]), "auto")
         self.assertEqual(
-            (entry["cost_total"], entry["cost_source"], entry["parse_failures"], entry["tokens_total"]),
+            (entry.cost_total, entry.cost_source, entry.parse_failures, entry.tokens_total),
             (None, "n/a", 0, 110),
         )
 
     def test_forced_gateway_cost_without_data_gives_none_not_zero(self) -> None:
         trials = trials_from_rows([fixtures.run_row(cost_computed=1.0)])
         (entry,) = aggregate(trials, "litellm")
-        self.assertEqual((entry["cost_total"], entry["cost_per_solved"], entry["cost_source"]), (None, None, "n/a"))
+        self.assertEqual((entry.cost_total, entry.cost_per_solved, entry.cost_source), (None, None, "n/a"))
 
     def test_forced_source_keeps_the_legacy_name(self) -> None:
         trials = trials_from_rows([fixtures.run_row(cost_computed=1.0)])
         (entry,) = aggregate(trials, "computed")
-        self.assertEqual((entry["cost_total"], entry["cost_source"]), (1.0, "computed"))
+        self.assertEqual((entry.cost_total, entry.cost_source), (1.0, "computed"))
 
     def test_unknown_cost_source_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -15933,7 +16443,7 @@ class AggregateTests(unittest.TestCase):
     def test_unsolved_pair_has_infinite_cost_per_solved(self) -> None:
         trials = trials_from_rows([fixtures.run_row(passed=False, cost_computed=1.0)])
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual((entry["cost_per_solved"], entry["tokens_per_solved"]), (float("inf"), float("inf")))
+        self.assertEqual((entry.cost_per_solved, entry.tokens_per_solved), (float("inf"), float("inf")))
 
 
 LEGACY_KEYS = [
@@ -15970,69 +16480,94 @@ def pair_trials(
 
 
 class StatisticsTests(unittest.TestCase):
+    def test_latency_percentiles_come_from_the_trials_of_the_pair(self) -> None:
+        rows = [fixtures.run_row(rep=i, wall_s=float(w)) for i, w in enumerate((5, 100, 7, 6), 1)]
+        (entry,) = aggregate(trials_from_rows(rows), "auto")
+        self.assertEqual((entry.latency_p50_s, entry.latency_p95_s), (6.0, 100.0))
+        self.assertIn("| 30 | 6 | 100 |", render(trials_from_rows(rows)))
+
     def test_three_reps_get_interval_and_pass_estimators(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True, True, False]), "auto")
         low, high = wilson_interval(2, 3)
-        self.assertEqual((entry["pass_ci_low"], entry["pass_ci_high"]), (low, high))
-        self.assertEqual(
-            (entry["k"], entry["pass_at_k"], entry["pass_hat_k"]), (3, pass_at_k(3, 2, 3), pass_hat_k(3, 2, 3))
-        )
-        self.assertLessEqual(entry["cost_per_solved_ci_low"], entry["cost_per_solved"])
-        self.assertGreaterEqual(entry["cost_per_solved_ci_high"], entry["cost_per_solved"])
-        self.assertEqual((entry["null_control"], entry["tie_with"]), (False, None))
+        self.assertEqual((entry.pass_ci_low, entry.pass_ci_high), (low, high))
+        self.assertEqual((entry.k, entry.pass_at_k, entry.pass_hat_k), (3, pass_at_k(3, 2, 3), pass_hat_k(3, 2, 3)))
+        self.assertLessEqual(known(entry.cost_per_solved_ci_low), known(entry.cost_per_solved))
+        self.assertGreaterEqual(known(entry.cost_per_solved_ci_high), known(entry.cost_per_solved))
+        self.assertEqual((entry.null_control, entry.tie_with), (False, None))
 
     def test_existing_keys_keep_their_order(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True]), "auto")
-        self.assertEqual(list(entry)[:17], LEGACY_KEYS)
+        self.assertEqual([f.name for f in fields(entry)][:17], LEGACY_KEYS)
 
     def test_k_is_the_smallest_run_count_over_tasks(self) -> None:
         trials = pair_trials("h", "m", [True, False, True], task="a") + pair_trials("h", "m", [True], task="b")
         trials += pair_trials("x", "m", [True], task="a")  # another pair has no runs on task b
-        table = {e["harness"]: e for e in aggregate(trials, "auto")}
-        self.assertEqual((table["h"]["k"], table["x"]["k"]), (1, 1))
-        self.assertAlmostEqual(table["h"]["pass_at_k"], (2 / 3 + 1) / 2)
+        table = {e.harness: e for e in aggregate(trials, "auto")}
+        self.assertEqual((table["h"].k, table["x"].k), (1, 1))
+        self.assertAlmostEqual(table["h"].pass_at_k, (2 / 3 + 1) / 2)
 
     def test_unknown_cost_gives_no_interval_tie_or_frontier(self) -> None:
         trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.1])
         (entry,) = aggregate(trials, "auto")
         self.assertEqual(
-            (entry["cost_per_solved"], entry["cost_per_solved_ci_low"], entry["cost_per_solved_ci_high"]),
+            (entry.cost_per_solved, entry.cost_per_solved_ci_low, entry.cost_per_solved_ci_high),
             (None, None, None),
         )
-        self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
+        self.assertEqual((entry.tie_with, entry.pareto), (None, False))
+
+    def test_partial_cost_is_kept_with_its_coverage_but_not_ranked(self) -> None:
+        trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.3])
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual((entry.cost_known, entry.runs), (2, 3))
+        self.assertAlmostEqual(known(entry.cost_partial), 0.4)
+        self.assertEqual((entry.cost_total, entry.cost_per_solved, entry.cost_per_run), (None, None, None))
+        self.assertEqual((entry.tie_with, entry.pareto), (None, False))
+
+    def test_no_known_cost_has_no_partial_value(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, True], [None, None]), "auto")
+        self.assertEqual((entry.cost_known, entry.cost_partial), (0, None))
+
+    def test_full_cost_coverage_matches_the_total(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, False], [0.1, 0.2]), "auto")
+        self.assertEqual(entry.cost_known, 2)
+        self.assertAlmostEqual(known(entry.cost_partial), known(entry.cost_total))
+
+    def test_the_report_labels_partial_cost_with_its_coverage(self) -> None:
+        text = render(pair_trials("h", "m", [True, True, True], [0.1, None, 0.3]))
+        self.assertIn("2/3", text)
 
     def test_zero_passes_have_infinite_cost_and_no_interval(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [False, False]), "auto")
-        self.assertEqual((entry["cost_per_solved"], entry["cost_per_solved_ci_low"]), (math.inf, None))
-        self.assertEqual(entry["tie_with"], None)
+        self.assertEqual((entry.cost_per_solved, entry.cost_per_solved_ci_low), (math.inf, None))
+        self.assertEqual(entry.tie_with, None)
 
     def test_overlapping_cost_intervals_tie_with_the_leader(self) -> None:
         trials = pair_trials("a", "m", [True] * 4, [0.10, 0.10, 0.12, 0.12])
         trials += pair_trials("b", "m", [True] * 4, [0.11, 0.11, 0.12, 0.12])
         table = aggregate(trials, "auto")
-        self.assertEqual([e["harness"] for e in table], ["a", "b"])
-        self.assertEqual([e["tie_with"] for e in table], [1, 1])
+        self.assertEqual([e.harness for e in table], ["a", "b"])
+        self.assertEqual([e.tie_with for e in table], [1, 1])
 
     def test_pareto_marks_pairs_no_other_pair_beats(self) -> None:
         trials = pair_trials("cheap", "m", [True, True], [0.1, 0.1]) + pair_trials(
             "dear", "m", [True, True], [0.2, 0.2]
         )
         trials += pair_trials("weak", "m", [True, False], [0.05, 0.05])
-        table = {e["harness"]: e["pareto"] for e in aggregate(trials, "auto")}
+        table = {e.harness: e.pareto for e in aggregate(trials, "auto")}
         self.assertEqual(table, {"cheap": True, "dear": False, "weak": True})
 
     def test_null_pairs_are_flagged_and_stay_off_the_frontier(self) -> None:
         trials = pair_trials("null", "none", [True], [0.0]) + pair_trials("h", "m", [True])
-        table = {e["harness"]: e for e in aggregate(trials, "auto", null_harnesses={"null"})}
-        self.assertEqual((table["null"]["null_control"], table["null"]["pareto"]), (True, False))
-        self.assertEqual((table["h"]["null_control"], table["h"]["pareto"]), (False, True))
+        table = {e.harness: e for e in aggregate(trials, "auto", null_harnesses={"null"})}
+        self.assertEqual((table["null"].null_control, table["null"].pareto), (True, False))
+        self.assertEqual((table["h"].null_control, table["h"].pareto), (False, True))
 
     def test_target_width_sets_the_repetitions_needed(self) -> None:
         trials = pair_trials("h", "m", [True, False])
         (wide,) = aggregate(trials, "auto", target_ci_width=0.4)
         (narrow,) = aggregate(trials, "auto", target_ci_width=0.1)
-        self.assertLess(wide["reps_needed"], narrow["reps_needed"])
-        self.assertEqual(narrow["reps_needed"], reps_for_ci_width(0.5, 0.1, 1))
+        self.assertLess(known(wide.reps_needed), known(narrow.reps_needed))
+        self.assertEqual(narrow.reps_needed, reps_for_ci_width(0.5, 0.1, 1))
 
 
 def render(trials: list[Any], null: tuple[str, ...] = (), **kwargs: Any) -> str:
@@ -16232,25 +16767,35 @@ class ToolCallStatisticsTests(unittest.TestCase):
 
     def test_averages_per_run_and_per_solved_task(self) -> None:
         (entry,) = aggregate(self.trials(4, 6, 8, passed=(True, False, True)), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (6.0, 9.0))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (6.0, 9.0))
 
     def test_one_unknown_trial_makes_the_pair_unknown_not_zero(self) -> None:
         (entry,) = aggregate(self.trials(4, None), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (None, None))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (None, None))
 
     def test_a_known_zero_stays_zero(self) -> None:
         (entry,) = aggregate(self.trials(0, 0), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (0.0, 0.0))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (0.0, 0.0))
 
     def test_nothing_solved_gives_infinite_per_solved(self) -> None:
         (entry,) = aggregate(self.trials(3, passed=(False,)), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (3.0, math.inf))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (3.0, math.inf))
 
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
         self.assertEqual(
-            list(entry)[-5:],
-            ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost", "rerun_disagreement"],
+            [f.name for f in fields(entry)][-9:],
+            [
+                "tool_calls_per_run",
+                "tool_calls_per_solved",
+                "errors",
+                "wasted_cost",
+                "rerun_disagreement",
+                "cost_known",
+                "cost_partial",
+                "latency_p50_s",
+                "latency_p95_s",
+            ],
         )
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
@@ -16346,22 +16891,22 @@ class ErrorTrialTests(unittest.TestCase):
         s = TrialStatus
         trials = self.make([s.PASSED] * 3 + [s.FAILED] + [s.ERROR] * 2)
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual((entry["runs"], entry["solved"], entry["pass_rate"], entry["errors"]), (4, 3, 0.75, 2))
-        self.assertAlmostEqual(entry["cost_total"], 0.4)
+        self.assertEqual((entry.runs, entry.solved, entry.pass_rate, entry.errors), (4, 3, 0.75, 2))
+        self.assertAlmostEqual(known(entry.cost_total), 0.4)
 
     def test_wasted_cost_sums_error_cost(self) -> None:
         s = TrialStatus
         (entry,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, 0.05]), "auto")
-        self.assertAlmostEqual(entry["wasted_cost"], 0.15)
+        self.assertAlmostEqual(known(entry.wasted_cost), 0.15)
         (unknown,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, None]), "auto")
-        self.assertIsNone(unknown["wasted_cost"])
+        self.assertIsNone(unknown.wasted_cost)
         (clean,) = aggregate(self.make([s.PASSED]), "auto")
-        self.assertEqual((clean["errors"], clean["wasted_cost"]), (0, 0.0))
+        self.assertEqual((clean.errors, clean.wasted_cost), (0, 0.0))
 
     def test_all_error_pair_is_listed_apart(self) -> None:
         s = TrialStatus
         trials = self.make([s.ERROR, s.ERROR]) + self.make([s.PASSED], harness="ok")
-        self.assertEqual([e["harness"] for e in aggregate(trials, "auto")], ["ok"])
+        self.assertEqual([e.harness for e in aggregate(trials, "auto")], ["ok"])
         self.assertEqual(unscored_pairs(trials), [("h", "m", 2)])
         md = render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
         self.assertIn("## No scored trials", md)
@@ -16447,30 +16992,31 @@ class NoiseColumnTests(unittest.TestCase):
             for rep, status in ((1, TrialStatus.PASSED), (2, TrialStatus.TIMEOUT)):
                 out.append(trial(target=target(harness="h", model="m"), task_id=f"t{i}", rep=rep, status=status))
         (entry,) = aggregate(out, "auto")
-        self.assertIsNone(entry["rerun_disagreement"])
+        self.assertIsNone(entry.rerun_disagreement)
 
     def test_report_has_noise_column(self) -> None:
         trials = self.trials(2, 4)
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual(entry["rerun_disagreement"], 0.2)
+        self.assertEqual(entry.rerun_disagreement, 0.2)
         md = render_markdown([entry], trials, "auto", NOW)
         self.assertIn("| Errors | Wasted cost | Noise |", md)
         row = next(line for line in md.splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| 20% |"), row)
         one = self.trials(1, 0)
         (entry,) = aggregate(one, "auto")
-        self.assertIsNone(entry["rerun_disagreement"])
+        self.assertIsNone(entry.rerun_disagreement)
         row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| - |"), row)
 
-    def test_noise_is_the_last_csv_column_and_unknown_is_empty(self) -> None:
+    def test_noise_comes_before_the_cost_coverage_columns_and_unknown_is_empty(self) -> None:
         path: Path = fixtures.tmpdir(self) / "s.csv"
         write_csv(aggregate(self.trials(2, 4), "auto"), path)
         header, row = path.read_text().splitlines()
-        self.assertEqual(header.split(",")[-3:], ["errors", "wasted_cost", "rerun_disagreement"])
-        self.assertEqual(row.split(",")[-1], "0.2")
+        columns = header.split(",")
+        self.assertEqual(columns[-7:-4], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-5], "0.2")
         write_csv(aggregate(self.trials(1, 0), "auto"), path)
-        self.assertEqual(path.read_text().splitlines()[1].split(",")[-1], "")
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-5], "")
 
 
 if __name__ == "__main__":
@@ -16495,11 +17041,13 @@ import shutil
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import fixtures
 import harness_bench as hb
+from hbench import execution
 from hbench import cli, report
 from hbench.core.convert import trials_from_rows
 from hbench.core.models import TrialResult
@@ -16808,17 +17356,31 @@ class SuiteCommandTests(unittest.TestCase):
         self.assertIn("No sandbox configured", out)
         self.assertNotIn("fizz/fizzbuzz", out)
 
+    def test_a_lost_container_does_not_stop_the_validation_of_the_other_tasks(self) -> None:
+        fixtures.write_fizzbuzz_suite(self.base, "second", "regression")
+
+        def check(cfg: Any, task: Any, base: Path, work_root: Path) -> Any:
+            engine = importlib.import_module("harness_bench")
+            lost = task["id"].startswith("fizz/")
+            return engine.TaskCheck(task["id"], untouched_passed=False, solution_passed=True, lost=lost)
+
+        argv = ["suite", "validate", "--run", "--allow-unsandboxed", str(self.suite), str(self.base / "suites/second")]
+        with mock.patch("harness_bench.validate_task_behavior", check):
+            out = self.call(*argv, code=1)
+        self.assertIn("fizz/fizzbuzz: container lost", out)
+        self.assertIn("second/fizzbuzz: ok", out)
+
     def test_validate_run_uses_the_sandbox_prefix_of_the_config(self) -> None:
         marker = self.base / "sandboxed.txt"
         self.cfg["sandbox"] = {"prefix": ["env", f"MARKER={marker}"]}
         calls: list[list[str]] = []
-        real_run_proc = importlib.import_module("harness_bench").run_proc
+        real_run_proc = execution.run_proc
 
         def spy(argv: list[str], *rest: Any) -> Any:
             calls.append(argv)
             return real_run_proc(argv, *rest)
 
-        with mock.patch("harness_bench.run_proc", spy):
+        with mock.patch.object(execution, "run_proc", spy):
             out = self.call("suite", "validate", "--run", "--config", self.write_config(), code=None)
         self.assertIn("fizz/fizzbuzz: ok", out)
         self.assertTrue(calls and all(c[:2] == ["env", f"MARKER={marker}"] for c in calls), calls)
@@ -17323,6 +17885,161 @@ class ShimMainTests(unittest.TestCase):
         with mock.patch.object(cli, "main") as cli_main, mock.patch.object(sys, "argv", ["x", "--help"]):
             hbl.main()
         cli_main.assert_called_once_with(["--help"], epilog=mock.ANY)
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+
+`tests/test_config.py`:
+
+```python
+"""The config module: typed errors, env helpers and the hash of a run (`hbench/config.py`)."""
+
+import json
+import unittest
+import unittest.mock
+from pathlib import Path
+
+import fixtures
+from hbench import config, env, errors, net
+
+ROOT = Path(__file__).resolve().parent.parent
+# Hashes recorded before the module existed: a change here breaks `--resume` and `run-trial` of older runs.
+SUITE_TASKS = "regression@1.0.0,examples-capability@1.0.0+dd35b0f231b6"
+PINNED = {
+    "config.example.json": "aa8b550ae43c720f3ae0ea2e886d942642b5b4f6bde9425306b4609cd4c65aeb",
+    "config.litellm.example.json": "cb5feb2c737ef3c04283849772a41930b5311cf8f19e44490ba1a9fe05ae6b00",
+}
+
+
+def minimal(**extra: object) -> dict[str, object]:
+    return {"tasks": [], "harnesses": {}, **extra}
+
+
+class HashTest(unittest.TestCase):
+    def test_hashes_of_the_example_configs_do_not_change(self) -> None:
+        for name, digest in PINNED.items():
+            with self.subTest(name):
+                cfg = config.expand_suites(json.loads((ROOT / name).read_text()), ROOT)
+                self.assertEqual(config.config_hash(cfg), digest)
+                self.assertEqual(config.suite_version_of(cfg["tasks"]), SUITE_TASKS)
+
+
+class ErrorTest(unittest.TestCase):
+    def test_a_bad_setting_raises_the_message_the_cli_prints(self) -> None:
+        cases = {
+            "invalid cost_source 'x'": minimal(cost_source="x"),
+            "litellm.api_key must name an environment variable": minimal(litellm={"api_key": "sk-1"}),
+            "invalid recommend_within_pp -1": minimal(recommend_within_pp=-1),
+            "sandbox: ": minimal(sandbox={"type": "nope"}),
+            "sinks: ": minimal(sinks=[{"type": "nope"}]),
+        }
+        for message, cfg in cases.items():
+            with self.subTest(message), self.assertRaises(errors.ConfigError) as caught:
+                config.validate_config(cfg)
+            self.assertIn(message, str(caught.exception))
+
+    def test_an_insecure_url_raises(self) -> None:
+        with self.assertRaisesRegex(errors.ConfigError, "judge.base_url must use https"):
+            net.check_litellm_url("http://example.com", "judge.base_url")
+        net.check_litellm_url("http://localhost:4000")
+
+    def test_exit_on_config_error_exits_with_the_message(self) -> None:
+        with self.assertRaises(SystemExit) as caught, errors.exit_on_config_error():
+            raise errors.ConfigError("boom")
+        self.assertEqual(caught.exception.code, "boom")
+
+
+class WarningTest(unittest.TestCase):
+    def test_an_ignored_hidden_tests_key_is_returned_as_a_warning(self) -> None:
+        task = {"id": "t", "hidden_tests": "h", "graders": [{"type": "command", "command": "true"}]}
+        warnings = config.validate_config(minimal(tasks=[task]))
+        self.assertEqual(
+            warnings, ["warning: task t sets 'hidden_tests' but its graders have no hidden_tests grader: ignored"]
+        )
+
+
+class PrintedWarningTest(unittest.TestCase):
+    def test_validate_and_warn_prints_each_warning(self) -> None:
+        task = {"id": "t", "hidden_tests": "h", "graders": [{"type": "command", "command": "true"}]}
+        with fixtures.quiet() as out:
+            config.validate_and_warn(minimal(tasks=[task]))
+        self.assertIn("warning: task t sets 'hidden_tests'", out.getvalue())
+
+
+class EnvTest(unittest.TestCase):
+    def test_spend_keys_never_reach_the_base_env(self) -> None:
+        cfg = {"env_passthrough": ["HB_SPEND"], "litellm": {"api_key": "${HB_SPEND}"}}
+        with unittest.mock.patch.dict("os.environ", {"HB_SPEND": "secret"}):
+            self.assertNotIn("HB_SPEND", env.base_env(cfg))
+            self.assertEqual(env.expand_env("a-${HB_SPEND}"), "a-secret")
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+
+`tests/test_planning.py`:
+
+```python
+"""The plan of a run (`hbench/planning.py`): the order of the trials and their ids."""
+
+import unittest
+
+import fixtures
+from hbench import planning
+from hbench.core.ids import trial_id
+from hbench.core.models import Target
+
+
+def config() -> dict[str, object]:
+    cfg = fixtures.fake_config({})
+    cfg["tasks"] = [dict(fixtures.fizzbuzz_task(), id="a"), dict(fixtures.fizzbuzz_task(), id="b")]
+    cfg["matrix"] = [{"harness": "claude", "model": "m1"}, {"harness": "codex", "model": "m2"}]
+    return cfg
+
+
+class PlanTest(unittest.TestCase):
+    def test_the_order_is_pairs_then_tasks_then_repetitions(self) -> None:
+        plan = [(p.hname, p.task["id"], p.rep) for p in planning.planned_trials(config(), None, 2)]
+        self.assertEqual(
+            plan,
+            [(h, t, r) for h in ("claude", "codex") for t in ("a", "b") for r in (1, 2)],
+        )
+
+    def test_only_keeps_the_named_harnesses(self) -> None:
+        self.assertEqual({p.hname for p in planning.planned_trials(config(), ["codex"], 1)}, {"codex"})
+
+    def test_the_trial_id_is_the_one_of_the_contract(self) -> None:
+        planned = next(planning.planned_trials(config(), None, 1))
+        target = Target(harness="claude", harness_version=planned.runner.version(), model="m1", params={})
+        self.assertEqual(planning.planned_trial_id("0" * 32, planned), trial_id("0" * 32, "a", target.target_id, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+
+`tests/test_release.py`:
+
+```python
+"""The version of a release is written in three places, which must agree."""
+
+import re
+import tomllib
+import unittest
+
+import fixtures
+import harness_bench as hb
+
+
+class VersionTest(unittest.TestCase):
+    def test_engine_project_and_changelog_name_the_same_release(self) -> None:
+        project = tomllib.loads((fixtures.ROOT / "pyproject.toml").read_text())["project"]["version"]
+        released = re.search(r"^## (\d+\.\d+\.\d+(?:rc\d+)?) ", (fixtures.ROOT / "CHANGELOG.md").read_text(), re.M)
+        assert released is not None, "CHANGELOG.md has no released version"
+        self.assertEqual((hb.VERSION, project), (released[1], released[1]))
 
 
 if __name__ == "__main__":
@@ -18363,7 +19080,12 @@ from unittest import mock
 
 import fake_litellm
 import fixtures
+from hbench.errors import ConfigError
+from hbench import grading
 import harness_bench as hb
+from hbench import config as hbconfig
+from hbench import env as hbenv
+from hbench import net as hbnet
 from hbench.calibration import Calibration, write_calibration
 from hbench.graders._files import resolve_artifact
 from hbench.graders.base import GradeContext
@@ -18862,7 +19584,7 @@ class JudgePostTests(JudgeServerCase):
 class GraderLoggerTests(unittest.TestCase):
     def test_the_log_is_redacted_whole_and_then_cut(self) -> None:
         logs, secret = fixtures.tmpdir(self), fixtures.fake_secret("grader-log")
-        log = hb.grader_logger(logs, "tag", [secret])("g")
+        log = grading.grader_logger(logs, "tag", [secret])("g")
         log("reason: " + secret + "\n")
         text = (logs / "tag.g.log").read_text()
         self.assertIn("***REDACTED***", text)
@@ -18870,27 +19592,27 @@ class GraderLoggerTests(unittest.TestCase):
 
     def test_a_secret_that_straddles_the_cut_leaves_no_fragment(self) -> None:
         logs, secret = fixtures.tmpdir(self), fixtures.fake_secret("straddle")
-        with mock.patch.object(hb, "MAX_GRADER_LOG_CHARS", 20):
-            hb.grader_logger(logs, "tag", [secret])("g")("x" * 15 + secret)
+        with mock.patch.object(grading, "MAX_GRADER_LOG_CHARS", 20):
+            grading.grader_logger(logs, "tag", [secret])("g")("x" * 15 + secret)
         text = (logs / "tag.g.log").read_text()
         self.assertNotIn(secret[:3], text)
         self.assertTrue(text.endswith("[log cut]\n"))
 
     def test_a_new_trial_starts_with_an_empty_log(self) -> None:
         logs = fixtures.tmpdir(self)
-        hb.grader_logger(logs, "tag", [])("g")("old\n")
-        hb.grader_logger(logs, "tag", [])("g")
+        grading.grader_logger(logs, "tag", [])("g")("old\n")
+        grading.grader_logger(logs, "tag", [])("g")
         self.assertFalse((logs / "tag.g.log").exists())
 
 
 class CheckUrlTests(unittest.TestCase):
     def test_the_message_names_the_setting_that_was_checked(self) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.check_litellm_url("http://litellm.example.com")
-        self.assertIn("litellm.base_url", str(cm.exception.code))
-        with self.assertRaises(SystemExit) as cm:
-            hb.check_litellm_url("http://litellm.example.com", "judge.base_url")
-        self.assertIn("judge.base_url", str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbnet.check_litellm_url("http://litellm.example.com")
+        self.assertIn("litellm.base_url", str(cm.exception))
+        with self.assertRaises(ConfigError) as cm:
+            hbnet.check_litellm_url("http://litellm.example.com", "judge.base_url")
+        self.assertIn("judge.base_url", str(cm.exception))
 
 
 def judge_section(**overrides: Any) -> dict[str, Any]:
@@ -18917,15 +19639,15 @@ class ValidateJudgeConfigTests(unittest.TestCase):
         return cfg
 
     def test_a_task_with_llm_rubric_needs_a_judge_section(self) -> None:
-        with self.assertRaises(SystemExit) as cm:
-            hb.validate_config(self.config())
-        self.assertIn("judge", str(cm.exception.code))
+        with self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(self.config())
+        self.assertIn("judge", str(cm.exception))
 
     def test_a_valid_section_passes_and_a_task_without_llm_rubric_needs_none(self) -> None:
         with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}):
-            hb.validate_config(self.config(judge_section()))
+            hbconfig.validate_config(self.config(judge_section()))
         cfg = fixtures.fake_config({})
-        hb.validate_config({**cfg, "judge": {"anything": "not checked without llm_rubric"}})
+        hbconfig.validate_config({**cfg, "judge": {"anything": "not checked without llm_rubric"}})
 
     def test_every_bad_option_exits_naming_the_key(self) -> None:
         bad_sections: list[tuple[Any, str]] = [
@@ -18950,29 +19672,31 @@ class ValidateJudgeConfigTests(unittest.TestCase):
         ]
         with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}):
             for section, word in bad_sections:
-                with self.assertRaises(SystemExit, msg=repr(section)) as cm:
-                    hb.validate_config(self.config(section))
-                self.assertIn(word, str(cm.exception.code), repr(section))
+                with self.assertRaises(ConfigError, msg=repr(section)) as cm:
+                    hbconfig.validate_config(self.config(section))
+                self.assertIn(word, str(cm.exception), repr(section))
 
     def test_an_unset_environment_variable_is_refused_for_a_task_that_needs_the_judge(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False) as env:
             env.pop("JUDGE_KEY", None)
-            with self.assertRaises(SystemExit) as cm:
-                hb.validate_config(self.config(judge_section()))
-        self.assertIn("JUDGE_KEY", str(cm.exception.code))
+            with self.assertRaises(ConfigError) as cm:
+                hbconfig.validate_config(self.config(judge_section()))
+        self.assertIn("JUDGE_KEY", str(cm.exception))
 
     def test_the_judge_key_must_not_reach_the_agents(self) -> None:
         cfg = self.config(judge_section())
         cfg["env_passthrough"] = ["JUDGE_KEY"]
-        with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}), self.assertRaises(SystemExit) as cm:
-            hb.validate_config(cfg)
-        self.assertIn("JUDGE_KEY", str(cm.exception.code))
-        self.assertEqual(hb.spend_key_vars(cfg), {"JUDGE_KEY"})
+        with mock.patch.dict(os.environ, {"JUDGE_KEY": "k"}), self.assertRaises(ConfigError) as cm:
+            hbconfig.validate_config(cfg)
+        self.assertIn("JUDGE_KEY", str(cm.exception))
+        self.assertEqual(hbenv.spend_key_vars(cfg), {"JUDGE_KEY"})
 
     def test_a_task_that_names_the_grader_but_is_not_a_dict_does_not_count(self) -> None:
-        self.assertTrue(hb.uses_judge({"tasks": [rubric_task()]}))
-        self.assertFalse(hb.uses_judge({"tasks": [fixtures.fizzbuzz_task()]}))
-        self.assertFalse(hb.uses_judge({"tasks": [dict(fixtures.fizzbuzz_task(), graders=[{"type": "command"}])]}))
+        self.assertTrue(hbconfig.uses_judge({"tasks": [rubric_task()]}))
+        self.assertFalse(hbconfig.uses_judge({"tasks": [fixtures.fizzbuzz_task()]}))
+        self.assertFalse(
+            hbconfig.uses_judge({"tasks": [dict(fixtures.fizzbuzz_task(), graders=[{"type": "command"}])]})
+        )
 
 
 class MakeJudgeTests(unittest.TestCase):
@@ -19189,8 +19913,8 @@ class JudgeRunTests(RunTestCase, JudgeServerCase):
 
     def test_the_judge_key_is_not_in_the_agent_environment_and_is_redacted_in_logs(self) -> None:
         with mock.patch.dict(os.environ, {"FAKE_KEY": fake_litellm.KEY}):
-            self.assertNotIn("FAKE_KEY", hb.base_env(self.cfg))
-        self.assertEqual(hb.spend_key_vars(self.cfg), {"FAKE_KEY"})
+            self.assertNotIn("FAKE_KEY", hbenv.base_env(self.cfg))
+        self.assertEqual(hbenv.spend_key_vars(self.cfg), {"FAKE_KEY"})
 
 
 if __name__ == "__main__":
@@ -19799,6 +20523,7 @@ from pathlib import Path
 from typing import Any
 
 import fixtures
+from hbench import config as hbconfig
 from hbench import cli, suites
 from hbench.graders import grade_plan
 
@@ -20233,12 +20958,11 @@ class ExampleSuiteTests(unittest.TestCase):
             self.assertNotIn("fizzbuzz", [t["id"] for t in cfg["tasks"]], name)
 
     def test_the_example_suites_expand_into_engine_tasks_of_a_valid_config(self) -> None:
-        import harness_bench as hb
 
-        cfg = hb.expand_suites(
+        cfg = hbconfig.expand_suites(
             {"suites": ["suites/regression", "suites/examples-capability"], "tasks": []}, fixtures.ROOT
         )
-        hb.validate_config({**cfg, "harnesses": {}})
+        hbconfig.validate_config({**cfg, "harnesses": {}})
         self.assertEqual(len(cfg["tasks"]), 4)
 
 
@@ -20261,7 +20985,9 @@ from typing import Any, TypeGuard
 from unittest import mock
 
 import fixtures
+from hbench import execution
 import harness_bench as hb
+from hbench import workspace
 from hbench.plugins import PluginError
 from hbench.sandboxes import BUILTIN_TYPES, Sandbox, SandboxError, SandboxSession, sandbox_for
 from test_plugins import installed
@@ -20598,13 +21324,13 @@ class LifecycleTests(RunTestCase):
 
     def test_every_command_ends_its_step_before_the_engine_looks_at_the_workdir_or_runs_the_next_one(self) -> None:
         events = self.sandbox.events
-        real_collect = hb.collect_changes
+        real_collect = workspace.collect_changes
 
         def collect(baseline: Any) -> Any:
             events.append("collect_changes")
             return real_collect(baseline)
 
-        with mock.patch.object(hb, "collect_changes", collect):
+        with mock.patch.object(workspace, "collect_changes", collect):
             fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
         commands = [i for i, e in enumerate(events) if e.startswith("argv ")]
         self.assertEqual(len(commands), 2)  # the agent, then the hidden tests
@@ -20620,7 +21346,10 @@ class LifecycleTests(RunTestCase):
         first = next(i for i, e in enumerate(events) if e.startswith("argv "))
         self.assertEqual(events[first + 1], "end_step")
         self.cfg["output_dir"] = "results-again"
-        with mock.patch.object(hb, "run_proc", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+        with (
+            mock.patch.object(execution, "run_proc", side_effect=RuntimeError("boom")),
+            self.assertRaises(RuntimeError),
+        ):
             fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
         self.assertEqual(events[-2:], ["end_step", "destroy"])
 
@@ -20652,10 +21381,10 @@ class LifecycleTests(RunTestCase):
         work = fixtures.tmpdir(self)
         session = self.sandbox.create(work, "t")
         with self.assertRaises(SandboxError):
-            hb.run_step(session, "true", dict(os.environ), 30, work / "log", work, work / "env", [])
+            execution.run_step(session, "true", dict(os.environ), 30, work / "log", work, work / "env", [])
 
     def test_the_session_is_destroyed_when_the_agent_step_raises(self) -> None:
-        with mock.patch.object(hb, "run_proc", side_effect=RuntimeError("boom")):
+        with mock.patch.object(execution, "run_proc", side_effect=RuntimeError("boom")):
             with self.assertRaises(RuntimeError):
                 fixtures.call_quiet(hb.cmd_run, args(), self.cfg, self.base)
         self.assertEqual(self.sandbox.events.count("destroy"), 1)
@@ -20682,7 +21411,7 @@ def local_argv(limits: Mapping[str, Any], argv: list[str]) -> list[str]:
 
 
 def run_limited(limits: Mapping[str, Any], code: str, timeout: float = 60) -> tuple[int, bool, str, str]:
-    return hb.run_proc(local_argv(limits, [fixtures.PY, "-c", code]), None, dict(os.environ), timeout)
+    return execution.run_proc(local_argv(limits, [fixtures.PY, "-c", code]), None, dict(os.environ), timeout)
 
 
 class LocalLimitsTests(unittest.TestCase):
@@ -21354,6 +22083,7 @@ from typing import Any
 from unittest import mock
 
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import results
 from hbench.core.convert import row_from_trial, trial_from_row, trials_from_rows
@@ -21913,13 +22643,13 @@ class ResumeRunTests(RunTestCase):
         leftover = work / ".fizzbuzz__pi__p_nofix__r1.env"
         leftover.write_text("SECRET=1")
         seen: list[bool] = []
-        real_write = hb.write_env_file
+        real_write = execution.write_env_file
 
         def spy(env: Any, path: Path) -> None:
             seen.append(path.exists() and path.read_text() == "SECRET=1")
             real_write(env, path)
 
-        with mock.patch.object(hb, "write_env_file", spy):
+        with mock.patch.object(execution, "write_env_file", spy):
             self.cmd_run(resume=run_dir.name)
         self.assertEqual((bool(seen), any(seen), leftover.exists()), (True, False, False))
 
@@ -22114,6 +22844,7 @@ from unittest import mock
 
 import fake_docker
 import fixtures
+from hbench import execution
 import harness_bench as hb
 from hbench import cli
 from hbench.doctor import Check, run_checks
@@ -22284,7 +23015,7 @@ class DockerChecksTests(DoctorCase):
 
     def test_a_machine_without_docker_fails_the_image_check_with_the_reason(self) -> None:
         self.use_docker()
-        with mock.patch.object(hb, "run_proc", side_effect=FileNotFoundError(2, "No such file or directory")):
+        with mock.patch.object(execution, "run_proc", side_effect=FileNotFoundError(2, "No such file or directory")):
             checks = self.checks()
         self.assertFalse(checks["sandbox"].ok)
         self.assertIn("docker: No such file or directory", checks["sandbox"].detail)
@@ -22380,6 +23111,12 @@ class UrlAndNetworkTests(ServerTestCase, DoctorCase):
         self.assertEqual([r[2] for r in self.server.requests], ["Bearer k-test"] * 2)
         self.assertIn("page_size=1", self.server.requests[1][1])
         self.assertEqual((checks["litellm health"].ok, checks["litellm spend key"].ok), (True, True))
+
+    def test_the_network_checks_find_the_engine_when_none_is_given(self) -> None:
+        self.server.route("/health/liveliness", ok("I'm alive!"))
+        self.server.route("/spend/logs/v2", ok({"data": [], "total_pages": 1}))
+        run_checks(self.cfg, self.base, True)
+        self.assertEqual([r[0] for r in self.server.requests], ["/health/liveliness", "/spend/logs/v2"])
 
     def test_a_spend_key_without_permission_fails_that_check_only(self) -> None:
         self.server.route("/health/liveliness", ok("I'm alive!"))
@@ -22626,7 +23363,7 @@ from pathlib import Path
 from typing import Any
 
 import fixtures
-import harness_bench as hb
+from hbench import env as hbenv
 from hbench.core.models import RunInfo, TrialResult
 from hbench.plugins import SINK_GROUP, PluginError
 from hbench.sinks import Sink, SinkError, sink_secret_vars, sinks_for
@@ -22785,7 +23522,7 @@ class OtlpSectionTests(unittest.TestCase):
         self.assertEqual(sink_secret_vars(cfg), {"HB_ONE", "HB_TWO"})
         self.assertEqual(sink_secret_vars({"sinks": [{"type": "otlp", "headers": "x"}]}), set())
         self.assertEqual(sink_secret_vars({}), set())
-        self.assertEqual(hb.spend_key_vars(cfg), {"HB_ONE", "HB_TWO"})
+        self.assertEqual(hbenv.spend_key_vars(cfg), {"HB_ONE", "HB_TWO"})
 
 
 class Recording:

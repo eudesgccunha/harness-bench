@@ -3,6 +3,7 @@
 import math
 import re
 import unittest
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,13 @@ from hbench.report import (
 from hbench.stats import pass_at_k, pass_hat_k, reps_for_ci_width, wilson_interval
 from test_core_models import target, trial, usage
 from test_golden import GOLDEN, mask_summary
+
+
+def known(value: float | None) -> float:
+    """Return a figure the test expects to be known."""
+    assert value is not None
+    return value
+
 
 NOW = datetime(2026, 11, 24, 12, 30)
 
@@ -62,19 +70,19 @@ class AggregateTests(unittest.TestCase):
         }
         (entry,) = aggregate(trials_from_rows([row]), "auto")
         self.assertEqual(
-            (entry["cost_total"], entry["cost_source"], entry["parse_failures"], entry["tokens_total"]),
+            (entry.cost_total, entry.cost_source, entry.parse_failures, entry.tokens_total),
             (None, "n/a", 0, 110),
         )
 
     def test_forced_gateway_cost_without_data_gives_none_not_zero(self) -> None:
         trials = trials_from_rows([fixtures.run_row(cost_computed=1.0)])
         (entry,) = aggregate(trials, "litellm")
-        self.assertEqual((entry["cost_total"], entry["cost_per_solved"], entry["cost_source"]), (None, None, "n/a"))
+        self.assertEqual((entry.cost_total, entry.cost_per_solved, entry.cost_source), (None, None, "n/a"))
 
     def test_forced_source_keeps_the_legacy_name(self) -> None:
         trials = trials_from_rows([fixtures.run_row(cost_computed=1.0)])
         (entry,) = aggregate(trials, "computed")
-        self.assertEqual((entry["cost_total"], entry["cost_source"]), (1.0, "computed"))
+        self.assertEqual((entry.cost_total, entry.cost_source), (1.0, "computed"))
 
     def test_unknown_cost_source_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -83,7 +91,7 @@ class AggregateTests(unittest.TestCase):
     def test_unsolved_pair_has_infinite_cost_per_solved(self) -> None:
         trials = trials_from_rows([fixtures.run_row(passed=False, cost_computed=1.0)])
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual((entry["cost_per_solved"], entry["tokens_per_solved"]), (float("inf"), float("inf")))
+        self.assertEqual((entry.cost_per_solved, entry.tokens_per_solved), (float("inf"), float("inf")))
 
 
 LEGACY_KEYS = [
@@ -120,69 +128,94 @@ def pair_trials(
 
 
 class StatisticsTests(unittest.TestCase):
+    def test_latency_percentiles_come_from_the_trials_of_the_pair(self) -> None:
+        rows = [fixtures.run_row(rep=i, wall_s=float(w)) for i, w in enumerate((5, 100, 7, 6), 1)]
+        (entry,) = aggregate(trials_from_rows(rows), "auto")
+        self.assertEqual((entry.latency_p50_s, entry.latency_p95_s), (6.0, 100.0))
+        self.assertIn("| 30 | 6 | 100 |", render(trials_from_rows(rows)))
+
     def test_three_reps_get_interval_and_pass_estimators(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True, True, False]), "auto")
         low, high = wilson_interval(2, 3)
-        self.assertEqual((entry["pass_ci_low"], entry["pass_ci_high"]), (low, high))
-        self.assertEqual(
-            (entry["k"], entry["pass_at_k"], entry["pass_hat_k"]), (3, pass_at_k(3, 2, 3), pass_hat_k(3, 2, 3))
-        )
-        self.assertLessEqual(entry["cost_per_solved_ci_low"], entry["cost_per_solved"])
-        self.assertGreaterEqual(entry["cost_per_solved_ci_high"], entry["cost_per_solved"])
-        self.assertEqual((entry["null_control"], entry["tie_with"]), (False, None))
+        self.assertEqual((entry.pass_ci_low, entry.pass_ci_high), (low, high))
+        self.assertEqual((entry.k, entry.pass_at_k, entry.pass_hat_k), (3, pass_at_k(3, 2, 3), pass_hat_k(3, 2, 3)))
+        self.assertLessEqual(known(entry.cost_per_solved_ci_low), known(entry.cost_per_solved))
+        self.assertGreaterEqual(known(entry.cost_per_solved_ci_high), known(entry.cost_per_solved))
+        self.assertEqual((entry.null_control, entry.tie_with), (False, None))
 
     def test_existing_keys_keep_their_order(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True]), "auto")
-        self.assertEqual(list(entry)[:17], LEGACY_KEYS)
+        self.assertEqual([f.name for f in fields(entry)][:17], LEGACY_KEYS)
 
     def test_k_is_the_smallest_run_count_over_tasks(self) -> None:
         trials = pair_trials("h", "m", [True, False, True], task="a") + pair_trials("h", "m", [True], task="b")
         trials += pair_trials("x", "m", [True], task="a")  # another pair has no runs on task b
-        table = {e["harness"]: e for e in aggregate(trials, "auto")}
-        self.assertEqual((table["h"]["k"], table["x"]["k"]), (1, 1))
-        self.assertAlmostEqual(table["h"]["pass_at_k"], (2 / 3 + 1) / 2)
+        table = {e.harness: e for e in aggregate(trials, "auto")}
+        self.assertEqual((table["h"].k, table["x"].k), (1, 1))
+        self.assertAlmostEqual(table["h"].pass_at_k, (2 / 3 + 1) / 2)
 
     def test_unknown_cost_gives_no_interval_tie_or_frontier(self) -> None:
         trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.1])
         (entry,) = aggregate(trials, "auto")
         self.assertEqual(
-            (entry["cost_per_solved"], entry["cost_per_solved_ci_low"], entry["cost_per_solved_ci_high"]),
+            (entry.cost_per_solved, entry.cost_per_solved_ci_low, entry.cost_per_solved_ci_high),
             (None, None, None),
         )
-        self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
+        self.assertEqual((entry.tie_with, entry.pareto), (None, False))
+
+    def test_partial_cost_is_kept_with_its_coverage_but_not_ranked(self) -> None:
+        trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.3])
+        (entry,) = aggregate(trials, "auto")
+        self.assertEqual((entry.cost_known, entry.runs), (2, 3))
+        self.assertAlmostEqual(known(entry.cost_partial), 0.4)
+        self.assertEqual((entry.cost_total, entry.cost_per_solved, entry.cost_per_run), (None, None, None))
+        self.assertEqual((entry.tie_with, entry.pareto), (None, False))
+
+    def test_no_known_cost_has_no_partial_value(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, True], [None, None]), "auto")
+        self.assertEqual((entry.cost_known, entry.cost_partial), (0, None))
+
+    def test_full_cost_coverage_matches_the_total(self) -> None:
+        (entry,) = aggregate(pair_trials("h", "m", [True, False], [0.1, 0.2]), "auto")
+        self.assertEqual(entry.cost_known, 2)
+        self.assertAlmostEqual(known(entry.cost_partial), known(entry.cost_total))
+
+    def test_the_report_labels_partial_cost_with_its_coverage(self) -> None:
+        text = render(pair_trials("h", "m", [True, True, True], [0.1, None, 0.3]))
+        self.assertIn("2/3", text)
 
     def test_zero_passes_have_infinite_cost_and_no_interval(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [False, False]), "auto")
-        self.assertEqual((entry["cost_per_solved"], entry["cost_per_solved_ci_low"]), (math.inf, None))
-        self.assertEqual(entry["tie_with"], None)
+        self.assertEqual((entry.cost_per_solved, entry.cost_per_solved_ci_low), (math.inf, None))
+        self.assertEqual(entry.tie_with, None)
 
     def test_overlapping_cost_intervals_tie_with_the_leader(self) -> None:
         trials = pair_trials("a", "m", [True] * 4, [0.10, 0.10, 0.12, 0.12])
         trials += pair_trials("b", "m", [True] * 4, [0.11, 0.11, 0.12, 0.12])
         table = aggregate(trials, "auto")
-        self.assertEqual([e["harness"] for e in table], ["a", "b"])
-        self.assertEqual([e["tie_with"] for e in table], [1, 1])
+        self.assertEqual([e.harness for e in table], ["a", "b"])
+        self.assertEqual([e.tie_with for e in table], [1, 1])
 
     def test_pareto_marks_pairs_no_other_pair_beats(self) -> None:
         trials = pair_trials("cheap", "m", [True, True], [0.1, 0.1]) + pair_trials(
             "dear", "m", [True, True], [0.2, 0.2]
         )
         trials += pair_trials("weak", "m", [True, False], [0.05, 0.05])
-        table = {e["harness"]: e["pareto"] for e in aggregate(trials, "auto")}
+        table = {e.harness: e.pareto for e in aggregate(trials, "auto")}
         self.assertEqual(table, {"cheap": True, "dear": False, "weak": True})
 
     def test_null_pairs_are_flagged_and_stay_off_the_frontier(self) -> None:
         trials = pair_trials("null", "none", [True], [0.0]) + pair_trials("h", "m", [True])
-        table = {e["harness"]: e for e in aggregate(trials, "auto", null_harnesses={"null"})}
-        self.assertEqual((table["null"]["null_control"], table["null"]["pareto"]), (True, False))
-        self.assertEqual((table["h"]["null_control"], table["h"]["pareto"]), (False, True))
+        table = {e.harness: e for e in aggregate(trials, "auto", null_harnesses={"null"})}
+        self.assertEqual((table["null"].null_control, table["null"].pareto), (True, False))
+        self.assertEqual((table["h"].null_control, table["h"].pareto), (False, True))
 
     def test_target_width_sets_the_repetitions_needed(self) -> None:
         trials = pair_trials("h", "m", [True, False])
         (wide,) = aggregate(trials, "auto", target_ci_width=0.4)
         (narrow,) = aggregate(trials, "auto", target_ci_width=0.1)
-        self.assertLess(wide["reps_needed"], narrow["reps_needed"])
-        self.assertEqual(narrow["reps_needed"], reps_for_ci_width(0.5, 0.1, 1))
+        self.assertLess(known(wide.reps_needed), known(narrow.reps_needed))
+        self.assertEqual(narrow.reps_needed, reps_for_ci_width(0.5, 0.1, 1))
 
 
 def render(trials: list[Any], null: tuple[str, ...] = (), **kwargs: Any) -> str:
@@ -382,25 +415,35 @@ class ToolCallStatisticsTests(unittest.TestCase):
 
     def test_averages_per_run_and_per_solved_task(self) -> None:
         (entry,) = aggregate(self.trials(4, 6, 8, passed=(True, False, True)), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (6.0, 9.0))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (6.0, 9.0))
 
     def test_one_unknown_trial_makes_the_pair_unknown_not_zero(self) -> None:
         (entry,) = aggregate(self.trials(4, None), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (None, None))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (None, None))
 
     def test_a_known_zero_stays_zero(self) -> None:
         (entry,) = aggregate(self.trials(0, 0), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (0.0, 0.0))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (0.0, 0.0))
 
     def test_nothing_solved_gives_infinite_per_solved(self) -> None:
         (entry,) = aggregate(self.trials(3, passed=(False,)), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (3.0, math.inf))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (3.0, math.inf))
 
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
         self.assertEqual(
-            list(entry)[-5:],
-            ["tool_calls_per_run", "tool_calls_per_solved", "errors", "wasted_cost", "rerun_disagreement"],
+            [f.name for f in fields(entry)][-9:],
+            [
+                "tool_calls_per_run",
+                "tool_calls_per_solved",
+                "errors",
+                "wasted_cost",
+                "rerun_disagreement",
+                "cost_known",
+                "cost_partial",
+                "latency_p50_s",
+                "latency_p95_s",
+            ],
         )
 
     def test_the_table_has_two_new_columns_with_n_a_when_unknown(self) -> None:
@@ -496,22 +539,22 @@ class ErrorTrialTests(unittest.TestCase):
         s = TrialStatus
         trials = self.make([s.PASSED] * 3 + [s.FAILED] + [s.ERROR] * 2)
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual((entry["runs"], entry["solved"], entry["pass_rate"], entry["errors"]), (4, 3, 0.75, 2))
-        self.assertAlmostEqual(entry["cost_total"], 0.4)
+        self.assertEqual((entry.runs, entry.solved, entry.pass_rate, entry.errors), (4, 3, 0.75, 2))
+        self.assertAlmostEqual(known(entry.cost_total), 0.4)
 
     def test_wasted_cost_sums_error_cost(self) -> None:
         s = TrialStatus
         (entry,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, 0.05]), "auto")
-        self.assertAlmostEqual(entry["wasted_cost"], 0.15)
+        self.assertAlmostEqual(known(entry.wasted_cost), 0.15)
         (unknown,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, None]), "auto")
-        self.assertIsNone(unknown["wasted_cost"])
+        self.assertIsNone(unknown.wasted_cost)
         (clean,) = aggregate(self.make([s.PASSED]), "auto")
-        self.assertEqual((clean["errors"], clean["wasted_cost"]), (0, 0.0))
+        self.assertEqual((clean.errors, clean.wasted_cost), (0, 0.0))
 
     def test_all_error_pair_is_listed_apart(self) -> None:
         s = TrialStatus
         trials = self.make([s.ERROR, s.ERROR]) + self.make([s.PASSED], harness="ok")
-        self.assertEqual([e["harness"] for e in aggregate(trials, "auto")], ["ok"])
+        self.assertEqual([e.harness for e in aggregate(trials, "auto")], ["ok"])
         self.assertEqual(unscored_pairs(trials), [("h", "m", 2)])
         md = render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
         self.assertIn("## No scored trials", md)
@@ -597,30 +640,31 @@ class NoiseColumnTests(unittest.TestCase):
             for rep, status in ((1, TrialStatus.PASSED), (2, TrialStatus.TIMEOUT)):
                 out.append(trial(target=target(harness="h", model="m"), task_id=f"t{i}", rep=rep, status=status))
         (entry,) = aggregate(out, "auto")
-        self.assertIsNone(entry["rerun_disagreement"])
+        self.assertIsNone(entry.rerun_disagreement)
 
     def test_report_has_noise_column(self) -> None:
         trials = self.trials(2, 4)
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual(entry["rerun_disagreement"], 0.2)
+        self.assertEqual(entry.rerun_disagreement, 0.2)
         md = render_markdown([entry], trials, "auto", NOW)
         self.assertIn("| Errors | Wasted cost | Noise |", md)
         row = next(line for line in md.splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| 20% |"), row)
         one = self.trials(1, 0)
         (entry,) = aggregate(one, "auto")
-        self.assertIsNone(entry["rerun_disagreement"])
+        self.assertIsNone(entry.rerun_disagreement)
         row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| - |"), row)
 
-    def test_noise_is_the_last_csv_column_and_unknown_is_empty(self) -> None:
+    def test_noise_comes_before_the_cost_coverage_columns_and_unknown_is_empty(self) -> None:
         path: Path = fixtures.tmpdir(self) / "s.csv"
         write_csv(aggregate(self.trials(2, 4), "auto"), path)
         header, row = path.read_text().splitlines()
-        self.assertEqual(header.split(",")[-3:], ["errors", "wasted_cost", "rerun_disagreement"])
-        self.assertEqual(row.split(",")[-1], "0.2")
+        columns = header.split(",")
+        self.assertEqual(columns[-7:-4], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-5], "0.2")
         write_csv(aggregate(self.trials(1, 0), "auto"), path)
-        self.assertEqual(path.read_text().splitlines()[1].split(",")[-1], "")
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-5], "")
 
 
 if __name__ == "__main__":

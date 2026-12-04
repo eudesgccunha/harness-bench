@@ -23,9 +23,9 @@ This table maps the code as it was at `e44c25c`. The test suite and tooling adde
 |---|---|
 | Parsers (`runners/`) | moved to `hbench/runners/` in Phase 3 (re-exported here) |
 | Cost (`cost/`) | `computed_cost` (204–212), cost pick in `aggregate.run_cost` (672–679) |
-| Safety (`sandbox/`) | `BASE_ENV`, `base_env`, `redact`, `validate_config`, `rmtree_inside`, `wrap`, `write_env_file` (220–303) |
-| Workdir (`sandbox/`) | `prepare_workdir`, `hardened_git`, `make_baseline` (git dir outside the workdir), `snapshot_protected`, `restore_protected`, `save_diff`, `nested_git_entries` |
-| Runner (`runners/`) | `run_proc` (308); `build_cmd` delegates to `hbench.runners.base.build_argv` |
+| Safety (`sandbox/`) | `BASE_ENV`, `base_env`, `validate_config`, `rmtree_inside`, `wrap`, `write_env_file` (220–303); `redact` moved to `hbench/textsafe.py` |
+| Workdir (`sandbox/`) | moved to `hbench/workspace.py`: `prepare_workdir`, `hardened_git`, `make_baseline` (git dir outside the workdir), `snapshot_protected`, `restore_protected`, `save_diff`, `nested_git_entries` |
+| Runner (`runners/`) | `run_proc` moved to `hbench/execution.py`; `build_cmd` delegates to `hbench.runners.base.build_argv` |
 | Planner and resume | loop in `cmd_run` (453–546), `done_keys` (412) |
 | Grader (`graders/`) | `grade_trial` runs the task's graders (Phase 3); `collect_changes` feeds `diff_constraints` |
 | Result writing (`sinks/`) | row dict appended to `results.jsonl` (528–540) |
@@ -99,7 +99,12 @@ defense; runners and graders are pure adapters that the engine calls.
 | `hbench/graders/base.py` | `Grader` protocol, `GradeContext` (with the injected `run`), `Change`, `parse_score`. |
 | `hbench/graders/{hidden_tests,command,diff_constraints}.py` | The bundled graders. |
 | `hbench/graders/compose.py`, `registry.py` | `compose` (`all`, `any`, `weighted`), `GRADERS`, `grader_for`, `grade_plan` (the graders of a task). |
-| `hbench/suites.py` | Suites as data (Phase 4, [ADR 0008](adr/0008-suites-as-data.md)): `load_suite` validates `suite.json` and keeps every path inside the suite directory, `suite_tasks` expands a suite into engine task dicts (`<suite>/<task>`). The engine's `expand_suites` appends them to `tasks`; `validate_task_behavior` runs the untouched and the solution check through `prepare_workdir` and `run_step`. |
+| `hbench/suites.py` | Suites as data (Phase 4, [ADR 0008](adr/0008-suites-as-data.md)): `load_suite` validates `suite.json` and keeps every path inside the suite directory, `suite_tasks` expands a suite into engine task dicts (`<suite>/<task>`). The engine's `expand_suites` appends them to `tasks`; `validate_task_behavior` runs the untouched and the solution check through `hbench.attempt`. |
+| `hbench/workspace.py`, `hbench/textsafe.py` | Part of the engine: workdir integrity (fresh copy, hardened git, baseline, protected paths, diff, changes), moved out of `harness_bench.py` with no behavior change. `textsafe` holds `redact` and `safe`. |
+| `hbench/execution.py` | Part of the engine: sandbox wrapper, env file, `run_proc` and the steps of a trial, moved out of `harness_bench.py` with no behavior change. |
+| `hbench/config.py`, `hbench/env.py`, `hbench/errors.py` | Config expansion, validation and hash, `${VAR}` handling and the typed `ConfigError`, moved out of `harness_bench.py`. Messages and `config_sha256` are unchanged. Later mentions of `validate_config`, `validate_judge`, `make_sandbox` or `make_sinks` in `harness_bench.py` refer to these (the engine keeps thin `make_sandbox` and `make_sinks`). |
+| `hbench/planning.py` | `Planned`, `planned_trials`, `planned_trial` and `planned_trial_id`, moved out of `harness_bench.py` with no behavior change. |
+| `hbench/attempt.py`, `hbench/grading.py` | Part of the engine: `run_attempt` holds the order of one attempt for `run` and `suite validate --run`; the two differ only in the adapter that changes the workdir and in what the caller passes (lost containers, session destroy, snapshot dir). |
 | `hbench/plugins.py` | Entry-point loading with clear `PluginError`s. Only reached for a type that is not built in. |
 
 In `cmd_run`: the runner builds the agent argv and parses usage; `collect_changes` captures the diff right
@@ -139,7 +144,7 @@ apply to every sandbox the same way.
 | `hbench/sandboxes/__init__.py` | `sandbox_for(cfg, run, env)`: the built-in type of `sandbox.type`, else a plugin of `harness_bench.sandboxes`. |
 | `hbench/results.py` | `RunWriter.open_existing`, `finished_trial_ids`, an `fsync` after each trial; `Heartbeat` (a daemon thread rewrites `heartbeat.json` every 30 s) and `heartbeat_is_live`. |
 | `hbench/doctor.py` | The checks behind `python3 -m hbench doctor`. |
-| `harness_bench.py` | `run_proc` kills the process group of every command; `_run_matrix` plans the trials, `_run_trial` runs one with its own session (destroyed in a `finally`); `open_resumed_run`, `restore_legacy_rows` and `discard_leftovers` are the resume path. |
+| `harness_bench.py` | `run_proc` (now in `hbench/execution.py`) kills the process group of every command; `_run_matrix` plans the trials, `_run_trial` runs one with its own session (destroyed in a `finally`); `open_resumed_run`, `restore_legacy_rows` and `discard_leftovers` are the resume path. |
 
 Order of the two result files for a trial: `trials.jsonl` first (flushed to disk), then the legacy row of `results.jsonl`;
 resume rewrites the legacy row of a trial that has none (`row_from_trial`). Contract 1.3.0 adds `RunInfo.sandbox`.

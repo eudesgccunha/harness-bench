@@ -13,7 +13,7 @@ from typing import Any
 
 from hbench.core.models import CONSTRAINT_KEYS, ContractError, Evidence, RunInfo, TargetDecision, TrialResult
 from hbench.graders._files import read_artifact
-from hbench.report import aggregate, fmt_money, noise_counts, unscored_pairs
+from hbench.report import TargetSummary, aggregate, fmt_money, noise_counts, unscored_pairs
 from hbench.results import atomic_write
 from hbench.stats import DEFAULT_NOISE_MARGIN_PP, cross_disagreement, mcnemar_exact, wilson_interval, within_noise
 
@@ -85,7 +85,7 @@ class Candidate:
     rank: int
     harness: str
     model: str
-    entry: Mapping[str, Any]
+    entry: TargetSummary
     failed: tuple[str, ...]
 
     @property
@@ -109,16 +109,16 @@ class Recommendation:
     null_control: tuple[str, ...]
 
 
-def _failures(entry: Mapping[str, Any], c: Constraints) -> tuple[str, ...]:
+def _failures(entry: TargetSummary, c: Constraints) -> tuple[str, ...]:
     """Why `entry` is not eligible. An unknown cost fails every cost constraint, once, as `unknown cost`."""
     reasons: list[str] = []
-    if not entry["solved"]:
+    if not entry.solved:
         reasons.append("solved nothing")
-    if c.min_pass_rate is not None and entry["pass_rate"] < c.min_pass_rate - 1e-9:
-        reasons.append(f"pass rate {entry['pass_rate']:.0%} < {c.min_pass_rate:.0%}")
+    if c.min_pass_rate is not None and entry.pass_rate < c.min_pass_rate - 1e-9:
+        reasons.append(f"pass rate {entry.pass_rate:.0%} < {c.min_pass_rate:.0%}")
     for label, value, limit in (
-        ("cost per solved", entry["cost_per_solved"], c.max_cost_per_solved),
-        ("cost per run", entry["cost_per_run"], c.max_cost_per_run),
+        ("cost per solved", entry.cost_per_solved, c.max_cost_per_solved),
+        ("cost per run", entry.cost_per_run, c.max_cost_per_run),
     ):
         if limit is None:
             continue
@@ -127,8 +127,8 @@ def _failures(entry: Mapping[str, Any], c: Constraints) -> tuple[str, ...]:
                 reasons.append("unknown cost")
         elif value > limit:
             reasons.append(f"{label} {fmt_money(value)} > {fmt_money(limit)}")
-    if c.max_latency_s is not None and entry["avg_wall_s"] > c.max_latency_s:
-        reasons.append(f"latency {entry['avg_wall_s']:.0f}s > {c.max_latency_s:g}s")
+    if c.max_latency_s is not None and entry.avg_wall_s > c.max_latency_s:
+        reasons.append(f"latency {entry.avg_wall_s:.0f}s > {c.max_latency_s:g}s")
     return tuple(reasons)
 
 
@@ -148,19 +148,19 @@ def recommend(
     candidates = tuple(
         Candidate(
             rank=rank,
-            harness=e["harness"],
-            model=e["model"],
+            harness=e.harness,
+            model=e.model,
             entry=e,
             failed=_failures(e, constraints),
         )
         for rank, e in enumerate(table, 1)
-        if not e["null_control"]
+        if not e.null_control
     )
     pick = next((c for c in candidates if c.eligible), None)
     tied: tuple[str, ...] = ()
-    if pick is not None and pick.entry["tie_with"] is not None:
+    if pick is not None and pick.entry.tie_with is not None:
         tied = tuple(
-            c.name for c in candidates if c is not pick and c.eligible and c.entry["tie_with"] == pick.entry["tie_with"]
+            c.name for c in candidates if c is not pick and c.eligible and c.entry.tie_with == pick.entry.tie_with
         )
     noisy: tuple[str, ...] = ()
     if pick is not None:
@@ -182,21 +182,21 @@ def recommend(
         pick=pick,
         tied=tied,
         noisy=noisy,
-        null_control=tuple(_name(e["harness"], e["model"]) for e in table if e["null_control"]),
+        null_control=tuple(_name(e.harness, e.model) for e in table if e.null_control),
     )
 
 
-def _noise(entry_a: Mapping[str, Any], entry_b: Mapping[str, Any]) -> float | None:
+def _noise(entry_a: TargetSummary, entry_b: TargetSummary) -> float | None:
     """The larger rerun disagreement of two entries; unknown when either is unknown."""
-    a, b = entry_a["rerun_disagreement"], entry_b["rerun_disagreement"]
+    a, b = entry_a.rerun_disagreement, entry_b.rerun_disagreement
     return None if a is None or b is None else max(a, b)
 
 
 def _within_noise(
     out_a: Mapping[tuple[str, int], bool],
     out_b: Mapping[tuple[str, int], bool],
-    entry_a: Mapping[str, Any],
-    entry_b: Mapping[str, Any],
+    entry_a: TargetSummary,
+    entry_b: TargetSummary,
     margin_pp: float,
 ) -> bool:
     return within_noise(cross_disagreement(out_a, out_b), _noise(entry_a, entry_b), margin_pp)
@@ -218,14 +218,14 @@ def decision_for(recommendation: Recommendation) -> TargetDecision:
         cost_source=recommendation.cost_source,
         constraints=recommendation.constraints.given(),
         evidence=Evidence(
-            runs=e["runs"],
-            solved=e["solved"],
-            pass_rate=e["pass_rate"],
-            pass_ci_low=e["pass_ci_low"],
-            pass_ci_high=e["pass_ci_high"],
-            cost_per_solved=e["cost_per_solved"],
-            cost_per_run=e["cost_per_run"],
-            avg_wall_s=e["avg_wall_s"],
+            runs=e.runs,
+            solved=e.solved,
+            pass_rate=e.pass_rate,
+            pass_ci_low=e.pass_ci_low,
+            pass_ci_high=e.pass_ci_high,
+            cost_per_solved=e.cost_per_solved,
+            cost_per_run=e.cost_per_run,
+            avg_wall_s=e.avg_wall_s,
         ),
     )
 
@@ -258,8 +258,8 @@ def render_recommendation(rec: Recommendation) -> str:
     for c in rec.candidates:
         e = c.entry
         lines.append(
-            f"| {c.rank} | {c.harness} | {c.model} | {e['solved']}/{e['runs']} | {e['pass_rate']:.0%} "
-            f"| {fmt_money(e['cost_per_solved'])} | {fmt_money(e['cost_per_run'])} | {e['avg_wall_s']:.0f} "
+            f"| {c.rank} | {c.harness} | {c.model} | {e.solved}/{e.runs} | {e.pass_rate:.0%} "
+            f"| {fmt_money(e.cost_per_solved)} | {fmt_money(e.cost_per_run)} | {e.avg_wall_s:.0f} "
             f"| {'; '.join(c.failed) or 'yes'} |"
         )
     pick = rec.pick
@@ -269,9 +269,9 @@ def render_recommendation(rec: Recommendation) -> str:
     else:
         e = pick.entry
         lines.append(
-            f"**Pick:** {pick.name} — pass rate {e['pass_rate']:.0%} "
-            f"(95% CI {_percent_range(e['pass_ci_low'], e['pass_ci_high'])}), "
-            f"{fmt_money(e['cost_per_solved'])} per solved task."
+            f"**Pick:** {pick.name} — pass rate {e.pass_rate:.0%} "
+            f"(95% CI {_percent_range(e.pass_ci_low, e.pass_ci_high)}), "
+            f"{fmt_money(e.cost_per_solved)} per solved task."
         )
         if rec.tied:
             lines += [
@@ -297,12 +297,12 @@ def recommendation_json(rec: Recommendation) -> dict[str, Any]:
             "rank": c.rank,
             "harness": c.harness,
             "model": c.model,
-            "runs": c.entry["runs"],
-            "solved": c.entry["solved"],
-            "pass_rate": c.entry["pass_rate"],
-            "cost_per_solved": _finite(c.entry["cost_per_solved"]),
-            "cost_per_run": c.entry["cost_per_run"],
-            "avg_wall_s": c.entry["avg_wall_s"],
+            "runs": c.entry.runs,
+            "solved": c.entry.solved,
+            "pass_rate": c.entry.pass_rate,
+            "cost_per_solved": _finite(c.entry.cost_per_solved),
+            "cost_per_run": c.entry.cost_per_run,
+            "avg_wall_s": c.entry.avg_wall_s,
             "eligible": c.eligible,
             "failed": list(c.failed),
         }
@@ -468,14 +468,14 @@ def _comparability(a: Run, b: Run) -> tuple[str, ...]:
     return tuple(warnings)
 
 
-def _side(rank: int, entry: Mapping[str, Any]) -> dict[str, Any]:
+def _side(rank: int, entry: TargetSummary) -> dict[str, Any]:
     return {
         "rank": rank,
-        "solved": entry["solved"],
-        "runs": entry["runs"],
-        "pass_rate": entry["pass_rate"],
-        "cost_per_solved": _finite(entry["cost_per_solved"]),
-        "cost_per_run": entry["cost_per_run"],
+        "solved": entry.solved,
+        "runs": entry.runs,
+        "pass_rate": entry.pass_rate,
+        "cost_per_solved": _finite(entry.cost_per_solved),
+        "cost_per_run": entry.cost_per_run,
     }
 
 
@@ -528,10 +528,10 @@ def compare(
     (info_a, trials_a), (info_b, trials_b) = a, b
     nulls = _null_in_both(trials_a, trials_b)
     tables = [
-        [e for e in aggregate(trials, cost_source, null_harnesses=nulls) if not e["null_control"]]
+        [e for e in aggregate(trials, cost_source, null_harnesses=nulls) if not e.null_control]
         for trials in (trials_a, trials_b)
     ]
-    entries = [{(e["harness"], e["model"]): (rank, e) for rank, e in enumerate(table, 1)} for table in tables]
+    entries = [{(e.harness, e.model): (rank, e) for rank, e in enumerate(table, 1)} for table in tables]
     in_a, in_b = entries
     pairs_a = {(t.target.harness, t.target.model) for t in trials_a}
     pairs_b = {(t.target.harness, t.target.model) for t in trials_b}
@@ -550,10 +550,8 @@ def compare(
                 "rank_b": rank_b,
                 "a": _side(rank_a, entry_a),
                 "b": _side(rank_b, entry_b),
-                "delta_pass_rate": entry_b["pass_rate"] - entry_a["pass_rate"],
-                "delta_cost_per_solved": _delta(
-                    _finite(entry_a["cost_per_solved"]), _finite(entry_b["cost_per_solved"])
-                ),
+                "delta_pass_rate": entry_b.pass_rate - entry_a.pass_rate,
+                "delta_cost_per_solved": _delta(_finite(entry_a.cost_per_solved), _finite(entry_b.cost_per_solved)),
                 "cross_disagreement": cross,
                 "rerun_disagreement": noise,
                 "within_noise": within_noise(cross, noise, noise_margin),
