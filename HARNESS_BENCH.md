@@ -521,7 +521,7 @@ from hbench.sinks.feed import SinkFeed  # noqa: E402
 from hbench.sandboxes import Sandbox, SandboxError  # noqa: E402
 from hbench.suites import SuiteError  # noqa: E402
 
-VERSION = "0.1.0"
+VERSION = "0.1.0rc1"
 
 # The parsers live in `hbench.runners`. They are re-exported under the legacy names.
 parse_claude: ParseUsage = _runners.parse_claude
@@ -18037,7 +18037,7 @@ import harness_bench as hb
 class VersionTest(unittest.TestCase):
     def test_engine_project_and_changelog_name_the_same_release(self) -> None:
         project = tomllib.loads((fixtures.ROOT / "pyproject.toml").read_text())["project"]["version"]
-        released = re.search(r"^## (\d+\.\d+\.\d+) ", (fixtures.ROOT / "CHANGELOG.md").read_text(), re.M)
+        released = re.search(r"^## (\d+\.\d+\.\d+(?:rc\d+)?) ", (fixtures.ROOT / "CHANGELOG.md").read_text(), re.M)
         assert released is not None, "CHANGELOG.md has no released version"
         self.assertEqual((hb.VERSION, project), (released[1], released[1]))
 
