@@ -485,7 +485,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1618,7 +1618,7 @@ def cmd_reconcile(args: argparse.Namespace, cfg: Mapping[str, Any], base: Path) 
 
 def aggregate(rows: Iterable[Mapping[str, Any]], cost_source: str) -> list[dict[str, Any]]:
     """Per harness x model entries from legacy rows (the work is done over contract trials)."""
-    return report.aggregate(trials_from_rows(rows), cost_source)
+    return [asdict(entry) for entry in report.aggregate(trials_from_rows(rows), cost_source)]
 
 
 def load_calibration(cfg: Mapping[str, Any], base: Path) -> Calibration | None:
@@ -7079,9 +7079,9 @@ import csv
 import math
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from hbench.calibration import MIN_KAPPA, MIN_LABELS, Calibration, calibration_status
 from hbench.core.models import CostSource, TerminationReason, TrialResult, TrialStatus
@@ -7168,6 +7168,51 @@ def _rerun_disagreement(trials: Sequence[TrialResult]) -> float | None:
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class TargetSummary:
+    """The figures of one harness x model pair. The field order is the CSV column order.
+
+    A cost that is not fully known is `None`, never 0. A cost or token figure per solved task is
+    `inf` when nothing was solved.
+    """
+
+    harness: str
+    model: str
+    cost_source: str
+    runs: int
+    solved: int
+    pass_rate: float
+    tokens_total: int
+    tokens_per_run: float
+    tokens_per_solved: float
+    cache_hit: float
+    cost_total: float | None
+    cost_per_run: float | None
+    cost_per_solved: float | None
+    cost_per_1m_tokens: float | None
+    avg_turns: float
+    avg_wall_s: float
+    parse_failures: int
+    pass_ci_low: float
+    pass_ci_high: float
+    k: int
+    pass_at_k: float
+    pass_hat_k: float
+    cost_per_solved_ci_low: float | None
+    cost_per_solved_ci_high: float | None
+    tie_with: int | None
+    pareto: bool
+    reps_needed: int | None
+    null_control: bool
+    tool_calls_per_run: float | None
+    tool_calls_per_solved: float | None
+    errors: int
+    wasted_cost: float | None
+    rerun_disagreement: float | None
+    cost_known: int
+    cost_partial: float | None
+
+
 def _pair_entry(
     harness: str,
     model: str,
@@ -7177,7 +7222,7 @@ def _pair_entry(
     errored: Sequence[TrialResult] = (),
     null: bool,
     target_ci_width: float,
-) -> dict[str, Any]:
+) -> TargetSummary:
     n = len(trials)
     solved = sum(1 for t in trials if t.passed)
     tokens = sum(t.usage.total_tokens for t in trials)
@@ -7195,59 +7240,64 @@ def _pair_entry(
     pass_low, pass_high = wilson_interval(solved, n)
     cost_ci = _cost_interval(harness, model, trials, costs)
     wasted = [t.usage.costs.pick(source)[0] for t in errored]
-    return {
-        "harness": harness,
-        "model": model,
-        "cost_source": "+".join(names) or "n/a",
-        "runs": n,
-        "solved": solved,
-        "pass_rate": solved / n,
-        "tokens_total": tokens,
-        "tokens_per_run": tokens / n,
-        "tokens_per_solved": tokens / solved if solved else math.inf,
-        "cache_hit": cache_read / (cache_read + fresh_in) if cache_read + fresh_in else 0,
-        "cost_total": cost,
-        "cost_per_run": cost / n if cost is not None else None,
-        "cost_per_solved": (cost / solved if solved else math.inf) if cost is not None else None,
-        "cost_per_1m_tokens": cost / tokens * 1e6 if cost is not None and tokens else None,
-        "avg_turns": sum(t.usage.turns for t in trials) / n,
-        "avg_wall_s": sum(t.latency_s for t in trials) / n,
-        "parse_failures": sum(1 for t in trials if not t.usage.parsed),
-        "pass_ci_low": pass_low,
-        "pass_ci_high": pass_high,
-        "k": k,
-        "pass_at_k": mean_over_tasks(counts, k, pass_at_k),
-        "pass_hat_k": mean_over_tasks(counts, k, pass_hat_k),
-        "cost_per_solved_ci_low": cost_ci[0] if cost_ci else None,
-        "cost_per_solved_ci_high": cost_ci[1] if cost_ci else None,
-        "tie_with": None,
-        "pareto": False,
-        "reps_needed": reps_for_ci_width(solved / n, target_ci_width, len(counts)),
-        "null_control": null,
-        "tool_calls_per_run": tool_calls / n if tool_calls is not None else None,
-        "tool_calls_per_solved": (tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
-        "errors": len(errored),
-        "wasted_cost": None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
-        "rerun_disagreement": _rerun_disagreement(trials),
-        "cost_known": len(known_costs),
-        "cost_partial": sum(known_costs) if known_costs else None,
-    }
+    return TargetSummary(
+        harness=harness,
+        model=model,
+        cost_source="+".join(names) or "n/a",
+        runs=n,
+        solved=solved,
+        pass_rate=solved / n,
+        tokens_total=tokens,
+        tokens_per_run=tokens / n,
+        tokens_per_solved=tokens / solved if solved else math.inf,
+        cache_hit=cache_read / (cache_read + fresh_in) if cache_read + fresh_in else 0,
+        cost_total=cost,
+        cost_per_run=cost / n if cost is not None else None,
+        cost_per_solved=(cost / solved if solved else math.inf) if cost is not None else None,
+        cost_per_1m_tokens=cost / tokens * 1e6 if cost is not None and tokens else None,
+        avg_turns=sum(t.usage.turns for t in trials) / n,
+        avg_wall_s=sum(t.latency_s for t in trials) / n,
+        parse_failures=sum(1 for t in trials if not t.usage.parsed),
+        pass_ci_low=pass_low,
+        pass_ci_high=pass_high,
+        k=k,
+        pass_at_k=mean_over_tasks(counts, k, pass_at_k),
+        pass_hat_k=mean_over_tasks(counts, k, pass_hat_k),
+        cost_per_solved_ci_low=cost_ci[0] if cost_ci else None,
+        cost_per_solved_ci_high=cost_ci[1] if cost_ci else None,
+        tie_with=None,
+        pareto=False,
+        reps_needed=reps_for_ci_width(solved / n, target_ci_width, len(counts)),
+        null_control=null,
+        tool_calls_per_run=tool_calls / n if tool_calls is not None else None,
+        tool_calls_per_solved=(tool_calls / solved if solved else math.inf) if tool_calls is not None else None,
+        errors=len(errored),
+        wasted_cost=None if any(c is None for c in wasted) else sum((c for c in wasted if c is not None), 0.0),
+        rerun_disagreement=_rerun_disagreement(trials),
+        cost_known=len(known_costs),
+        cost_partial=sum(known_costs) if known_costs else None,
+    )
 
 
-def _mark_ties_and_frontier(table: list[dict[str, Any]]) -> None:
-    """Fill `tie_with` and `pareto` once the table is sorted. Null pairs and unknown costs take part in neither."""
+def _with_ties_and_frontier(table: Sequence[TargetSummary]) -> list[TargetSummary]:
+    """Fill `tie_with` and `pareto` of a sorted table. Null pairs and unknown costs take part in neither."""
     intervals: list[Interval | None] = [
         None
-        if e["null_control"] or e["cost_per_solved_ci_low"] is None
-        else (e["cost_per_solved_ci_low"], e["cost_per_solved_ci_high"])
+        if e.null_control or e.cost_per_solved_ci_low is None or e.cost_per_solved_ci_high is None
+        else (e.cost_per_solved_ci_low, e.cost_per_solved_ci_high)
         for e in table
     ]
-    for entry, leader in zip(table, tie_leaders(intervals), strict=True):
-        entry["tie_with"] = leader
-    eligible = [e for e in table if e["cost_per_run"] is not None and e["solved"] and not e["null_control"]]
-    on_front = pareto_front([(e["cost_per_run"], e["pass_rate"]) for e in eligible])
-    for entry, flag in zip(eligible, on_front, strict=True):
-        entry["pareto"] = flag
+    eligible = [
+        (i, e.cost_per_run, e.pass_rate)
+        for i, e in enumerate(table)
+        if e.cost_per_run is not None and e.solved and not e.null_control
+    ]
+    flags = pareto_front([(cost, rate) for _, cost, rate in eligible])
+    front = {i for (i, _, _), flag in zip(eligible, flags, strict=True) if flag}
+    return [
+        replace(entry, tie_with=leader, pareto=i in front)
+        for i, (entry, leader) in enumerate(zip(table, tie_leaders(intervals), strict=True))
+    ]
 
 
 def aggregate(
@@ -7256,7 +7306,7 @@ def aggregate(
     *,
     null_harnesses: Collection[str] = (),
     target_ci_width: float = 0.2,
-) -> list[dict[str, Any]]:
+) -> list[TargetSummary]:
     """One entry per harness x model pair, cheapest per solved task first (unknown costs next, negative controls last).
 
     Besides the cost and token figures, each entry carries the uncertainty of its pass rate and cost, ties,
@@ -7280,13 +7330,12 @@ def aggregate(
         for (h, m), ts in groups.items()
     ]
 
-    def sort_key(entry: dict[str, Any]) -> tuple[bool, bool, float, float]:
-        c = entry["cost_per_solved"]
-        return (entry["null_control"], c is None, c if c is not None else 0, -entry["pass_rate"])
+    def sort_key(entry: TargetSummary) -> tuple[bool, bool, float, float]:
+        c = entry.cost_per_solved
+        return (entry.null_control, c is None, c if c is not None else 0, -entry.pass_rate)
 
     table.sort(key=sort_key)
-    _mark_ties_and_frontier(table)
-    return table
+    return _with_ties_and_frontier(table)
 
 
 def unscored_pairs(trials: Sequence[TrialResult]) -> list[tuple[str, str, int]]:
@@ -7296,14 +7345,14 @@ def unscored_pairs(trials: Sequence[TrialResult]) -> list[tuple[str, str, int]]:
     return sorted((h, m, n) for (h, m), n in errors.items() if (h, m) not in scored)
 
 
-def write_csv(table: Sequence[Mapping[str, Any]], path: Path) -> None:
+def write_csv(table: Sequence[TargetSummary], path: Path) -> None:
     if not table:  # every trial was an error: nothing to rank
         path.write_text("")
         return
     with path.open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(table[0].keys()))
+        w = csv.DictWriter(f, fieldnames=[field.name for field in fields(TargetSummary)])
         w.writeheader()
-        w.writerows(table)
+        w.writerows(asdict(entry) for entry in table)
 
 
 _HEAD = (
@@ -7319,48 +7368,46 @@ def _range(low: float | None, high: float | None, fmt: Callable[[float], str], u
     return "n/a" if low is None or high is None else f"{fmt(low)}–{fmt(high)}{unit}"
 
 
-def _cost_source_cell(t: Mapping[str, Any]) -> str:
+def _cost_source_cell(t: TargetSummary) -> str:
     """The cost source; a partly known cost adds its coverage and the sum of the known costs (not ranked)."""
-    if t["cost_partial"] is None or t["cost_known"] == t["runs"]:
-        return str(t["cost_source"])
-    return f"{t['cost_source']} ({t['cost_known']}/{t['runs']} costs, partial {fmt_money(t['cost_partial'])})"
+    if t.cost_partial is None or t.cost_known == t.runs:
+        return str(t.cost_source)
+    return f"{t.cost_source} ({t.cost_known}/{t.runs} costs, partial {fmt_money(t.cost_partial)})"
 
 
-def _table_line(i: int, t: Mapping[str, Any]) -> str:
+def _table_line(i: int, t: TargetSummary) -> str:
     return (
-        f"| {i} | {t['harness']} | {t['model']} | {t['solved']}/{t['runs']} "
-        f"| {t['pass_rate']:.0%} | {fmt_money(t['cost_per_solved'])} | {fmt_money(t['cost_per_run'])} "
-        f"| {fmt_money(t['cost_per_1m_tokens'])} | {fmt_int(t['tokens_per_solved'])} "
-        f"| {fmt_int(t['tokens_per_run'])} | {t['cache_hit']:.0%} | {t['avg_turns']:.1f} "
-        f"| {t['avg_wall_s']:.0f} | {_cost_source_cell(t)} "
-        f"| {_range(t['pass_ci_low'], t['pass_ci_high'], lambda v: f'{v * 100:.0f}', '%')} "
-        f"| {t['pass_at_k']:.0%} (k={t['k']}) | {t['pass_hat_k']:.0%} (k={t['k']}) "
-        f"| {_range(t['cost_per_solved_ci_low'], t['cost_per_solved_ci_high'], fmt_money)} "
-        f"| {'' if t['tie_with'] is None else f'={t["tie_with"]}'} | {'yes' if t['pareto'] else ''} "
-        f"| {fmt_tool_calls(t['tool_calls_per_run'])} | {fmt_tool_calls(t['tool_calls_per_solved'])} "
-        f"| {t['errors']} | {fmt_money(t['wasted_cost'])} "
-        f"| {'-' if t['rerun_disagreement'] is None else f'{t["rerun_disagreement"]:.0%}'} |"
+        f"| {i} | {t.harness} | {t.model} | {t.solved}/{t.runs} "
+        f"| {t.pass_rate:.0%} | {fmt_money(t.cost_per_solved)} | {fmt_money(t.cost_per_run)} "
+        f"| {fmt_money(t.cost_per_1m_tokens)} | {fmt_int(t.tokens_per_solved)} "
+        f"| {fmt_int(t.tokens_per_run)} | {t.cache_hit:.0%} | {t.avg_turns:.1f} "
+        f"| {t.avg_wall_s:.0f} | {_cost_source_cell(t)} "
+        f"| {_range(t.pass_ci_low, t.pass_ci_high, lambda v: f'{v * 100:.0f}', '%')} "
+        f"| {t.pass_at_k:.0%} (k={t.k}) | {t.pass_hat_k:.0%} (k={t.k}) "
+        f"| {_range(t.cost_per_solved_ci_low, t.cost_per_solved_ci_high, fmt_money)} "
+        f"| {'' if t.tie_with is None else f'={t.tie_with}'} | {'yes' if t.pareto else ''} "
+        f"| {fmt_tool_calls(t.tool_calls_per_run)} | {fmt_tool_calls(t.tool_calls_per_solved)} "
+        f"| {t.errors} | {fmt_money(t.wasted_cost)} "
+        f"| {'-' if t.rerun_disagreement is None else f'{t.rerun_disagreement:.0%}'} |"
     )
 
 
-def _name(t: Mapping[str, Any]) -> str:
-    return f"{t['harness']}/{t['model']}"
+def _name(t: TargetSummary) -> str:
+    return f"{t.harness}/{t.model}"
 
 
-def _recommendation_lines(table: Sequence[Mapping[str, Any]], within_pp: float) -> list[str]:
+def _recommendation_lines(table: Sequence[TargetSummary], within_pp: float) -> list[str]:
     """The cheapest pair per solved task among those within `within_pp` points of the best pass rate."""
-    real = [t for t in table if not t["null_control"]]
+    real = [t for t in table if not t.null_control]
     if not real:
         return []
-    best = max(t["pass_rate"] for t in real)
+    best = max(t.pass_rate for t in real)
     eligible = [
-        t
-        for t in real
-        if t["solved"] and t["cost_per_solved"] is not None and t["pass_rate"] >= best - within_pp / 100 - 1e-9
+        t for t in real if t.solved and t.cost_per_solved is not None and t.pass_rate >= best - within_pp / 100 - 1e-9
     ]
     if not eligible:
         return []
-    pick = min(eligible, key=lambda t: t["cost_per_solved"])
+    pick = min(eligible, key=lambda t: t.cost_per_solved or 0.0)
     return [
         "",
         f"**Recommendation:** {_name(pick)} — cheapest per solved task within {within_pp:g} pp "
@@ -7368,23 +7415,23 @@ def _recommendation_lines(table: Sequence[Mapping[str, Any]], within_pp: float) 
     ]
 
 
-def _pareto_lines(table: Sequence[Mapping[str, Any]]) -> list[str]:
-    front = [t for t in table if t["pareto"]]
+def _pareto_lines(table: Sequence[TargetSummary]) -> list[str]:
+    front = [t for t in table if t.pareto]
     if not front:
         return []
     lines = ["", "## Pareto frontier (cost per run × pass rate)", ""]
-    return lines + [f"- {_name(t)}: {fmt_money(t['cost_per_run'])} per run, {t['pass_rate']:.0%}" for t in front]
+    return lines + [f"- {_name(t)}: {fmt_money(t.cost_per_run)} per run, {t.pass_rate:.0%}" for t in front]
 
 
-def _null_control_lines(table: Sequence[Mapping[str, Any]]) -> list[str]:
-    nulls = [t for t in table if t["null_control"]]
+def _null_control_lines(table: Sequence[TargetSummary]) -> list[str]:
+    nulls = [t for t in table if t.null_control]
     if not nulls:
         return []
-    passed = [t for t in nulls if t["solved"]]
+    passed = [t for t in nulls if t.solved]
     lines = ["", "## Negative control", ""]
     if not passed:
         return lines + ["null control solved nothing."]
-    names = ", ".join(f"{_name(t)} ({t['solved']}/{t['runs']})" for t in passed)
+    names = ", ".join(f"{_name(t)} ({t.solved}/{t.runs})" for t in passed)
     return lines + [f"**Warning:** null control solved tasks: {names}. The hidden tests are too lenient."]
 
 
@@ -7411,8 +7458,8 @@ def drop_saturated(trials: Sequence[TrialResult], null_harnesses: Collection[str
     return [t for t in trials if t.task_id not in saturated]
 
 
-def _discrimination_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
-    null = {t["harness"] for t in table if t["null_control"]}
+def _discrimination_lines(table: Sequence[TargetSummary], trials: Sequence[TrialResult]) -> list[str]:
+    null = {t.harness for t in table if t.null_control}
     saturated, unsolved = task_discrimination(_real_trials(trials, null))
     lines = []
     if saturated:
@@ -7426,16 +7473,16 @@ def _outcomes(trials: Sequence[TrialResult], pair: tuple[str, str]) -> dict[tupl
     return {(t.task_id, t.rep): t.passed for t in trials if t.scored and (t.target.harness, t.target.model) == pair}
 
 
-def _paired_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
+def _paired_lines(table: Sequence[TargetSummary], trials: Sequence[TrialResult]) -> list[str]:
     """Exact McNemar test between the best-ranked real pair and every other real pair, pairing runs by task and rep."""
-    real = [(rank, t) for rank, t in enumerate(table, 1) if not t["null_control"]]
+    real = [(rank, t) for rank, t in enumerate(table, 1) if not t.null_control]
     if len(real) < 2:
         return []
     (ref_rank, ref), others = real[0], real[1:]
-    ref_out = _outcomes(trials, (ref["harness"], ref["model"]))
+    ref_out = _outcomes(trials, (ref.harness, ref.model))
     lines = []
     for rank, t in others:
-        out = _outcomes(trials, (t["harness"], t["model"]))
+        out = _outcomes(trials, (t.harness, t.model))
         shared = ref_out.keys() & out.keys()
         if not shared:
             continue
@@ -7448,17 +7495,17 @@ def _paired_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResu
     return ["", f"## Paired comparison vs #{ref_rank} (McNemar, exact)", "", note, ""] + lines
 
 
-def _reps_text(t: Mapping[str, Any], trials: Sequence[TrialResult]) -> str:
-    if t["reps_needed"] is not None:
-        return str(t["reps_needed"])
-    own = [x for x in trials if (x.target.harness, x.target.model) == (t["harness"], t["model"])]
+def _reps_text(t: TargetSummary, trials: Sequence[TrialResult]) -> str:
+    if t.reps_needed is not None:
+        return str(t.reps_needed)
+    own = [x for x in trials if (x.target.harness, x.target.model) == (t.harness, t.model)]
     return f"more than {MAX_RUNS // len(_task_counts(own))}"
 
 
 def _repetitions_lines(
-    table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult], target_ci_width: float
+    table: Sequence[TargetSummary], trials: Sequence[TrialResult], target_ci_width: float
 ) -> list[str]:
-    real = [t for t in table if not t["null_control"]]
+    real = [t for t in table if not t.null_control]
     if not real:
         return []
     lines = [
@@ -7469,8 +7516,8 @@ def _repetitions_lines(
     return ["", "## Repetitions", ""] + lines
 
 
-def _per_task_lines(table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult]) -> list[str]:
-    pairs = [(t["harness"], t["model"]) for t in table]
+def _per_task_lines(table: Sequence[TargetSummary], trials: Sequence[TrialResult]) -> list[str]:
+    pairs = [(t.harness, t.model) for t in table]
     lines = [
         "",
         "## Per task (solved/runs)",
@@ -7493,13 +7540,13 @@ def _suite_kind_of(task_id: str, suite_kinds: Mapping[str, str]) -> str | None:
     return suite_kinds.get(suite) if slash else None
 
 
-def _failed_regressions(table: Sequence[Mapping[str, Any]], regression: Sequence[TrialResult]) -> list[str]:
+def _failed_regressions(table: Sequence[TargetSummary], regression: Sequence[TrialResult]) -> list[str]:
     """`pair (task solved/runs)` for every regression task a real (non-null) pair did not solve in every run."""
     failed = []
     for entry in table:
-        if entry["null_control"]:
+        if entry.null_control:
             continue
-        mine = [t for t in regression if (t.target.harness, t.target.model) == (entry["harness"], entry["model"])]
+        mine = [t for t in regression if (t.target.harness, t.target.model) == (entry.harness, entry.model)]
         for task in sorted({t.task_id for t in mine}):
             runs = [t for t in mine if t.task_id == task]
             if not all(t.passed for t in runs):
@@ -7508,7 +7555,7 @@ def _failed_regressions(table: Sequence[Mapping[str, Any]], regression: Sequence
 
 
 def _suite_kind_lines(
-    table: Sequence[Mapping[str, Any]], trials: Sequence[TrialResult], suite_kinds: Mapping[str, str]
+    table: Sequence[TargetSummary], trials: Sequence[TrialResult], suite_kinds: Mapping[str, str]
 ) -> list[str]:
     """Solved/runs per pair for each suite kind, and a warning for every regression task a real pair failed.
     Only when the trials come from more than one kind: a lone kind says nothing the main table does not."""
@@ -7519,7 +7566,7 @@ def _suite_kind_lines(
             by_kind.setdefault(kind, []).append(t)
     if len(by_kind) < 2:
         return []
-    pairs = [(t["harness"], t["model"]) for t in table]
+    pairs = [(t.harness, t.model) for t in table]
     lines = [
         "",
         "## By suite kind",
@@ -7605,7 +7652,7 @@ def _failure_reason_lines(trials: Sequence[TrialResult]) -> list[str]:
 
 
 def render_markdown(
-    table: Sequence[Mapping[str, Any]],
+    table: Sequence[TargetSummary],
     trials: Sequence[TrialResult],
     cost_source: str,
     now: datetime,
@@ -7634,12 +7681,12 @@ def render_markdown(
     unscored = _no_scored_lines(trials)
     reasons = _failure_reason_lines(trials)
     trials = [t for t in trials if t.scored]
-    bad = [t for t in table if t["parse_failures"]]
+    bad = [t for t in table if t.parse_failures]
     if bad:
         lines += [
             "",
             "**Warning:** no token data from the harness for: "
-            + ", ".join(f"{t['harness']}/{t['model']} ({t['parse_failures']})" for t in bad)
+            + ", ".join(f"{t.harness}/{t.model} ({t.parse_failures})" for t in bad)
             + ". See `results/logs/*.agent.jsonl`.",
         ]
     lines += _recommendation_lines(table, recommend_within_pp)
@@ -16143,6 +16190,7 @@ if __name__ == "__main__":
 import math
 import re
 import unittest
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -16164,6 +16212,13 @@ from hbench.report import (
 from hbench.stats import pass_at_k, pass_hat_k, reps_for_ci_width, wilson_interval
 from test_core_models import target, trial, usage
 from test_golden import GOLDEN, mask_summary
+
+
+def known(value: float | None) -> float:
+    """Return a figure the test expects to be known."""
+    assert value is not None
+    return value
+
 
 NOW = datetime(2026, 11, 24, 12, 30)
 
@@ -16202,19 +16257,19 @@ class AggregateTests(unittest.TestCase):
         }
         (entry,) = aggregate(trials_from_rows([row]), "auto")
         self.assertEqual(
-            (entry["cost_total"], entry["cost_source"], entry["parse_failures"], entry["tokens_total"]),
+            (entry.cost_total, entry.cost_source, entry.parse_failures, entry.tokens_total),
             (None, "n/a", 0, 110),
         )
 
     def test_forced_gateway_cost_without_data_gives_none_not_zero(self) -> None:
         trials = trials_from_rows([fixtures.run_row(cost_computed=1.0)])
         (entry,) = aggregate(trials, "litellm")
-        self.assertEqual((entry["cost_total"], entry["cost_per_solved"], entry["cost_source"]), (None, None, "n/a"))
+        self.assertEqual((entry.cost_total, entry.cost_per_solved, entry.cost_source), (None, None, "n/a"))
 
     def test_forced_source_keeps_the_legacy_name(self) -> None:
         trials = trials_from_rows([fixtures.run_row(cost_computed=1.0)])
         (entry,) = aggregate(trials, "computed")
-        self.assertEqual((entry["cost_total"], entry["cost_source"]), (1.0, "computed"))
+        self.assertEqual((entry.cost_total, entry.cost_source), (1.0, "computed"))
 
     def test_unknown_cost_source_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -16223,7 +16278,7 @@ class AggregateTests(unittest.TestCase):
     def test_unsolved_pair_has_infinite_cost_per_solved(self) -> None:
         trials = trials_from_rows([fixtures.run_row(passed=False, cost_computed=1.0)])
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual((entry["cost_per_solved"], entry["tokens_per_solved"]), (float("inf"), float("inf")))
+        self.assertEqual((entry.cost_per_solved, entry.tokens_per_solved), (float("inf"), float("inf")))
 
 
 LEGACY_KEYS = [
@@ -16263,50 +16318,48 @@ class StatisticsTests(unittest.TestCase):
     def test_three_reps_get_interval_and_pass_estimators(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True, True, False]), "auto")
         low, high = wilson_interval(2, 3)
-        self.assertEqual((entry["pass_ci_low"], entry["pass_ci_high"]), (low, high))
-        self.assertEqual(
-            (entry["k"], entry["pass_at_k"], entry["pass_hat_k"]), (3, pass_at_k(3, 2, 3), pass_hat_k(3, 2, 3))
-        )
-        self.assertLessEqual(entry["cost_per_solved_ci_low"], entry["cost_per_solved"])
-        self.assertGreaterEqual(entry["cost_per_solved_ci_high"], entry["cost_per_solved"])
-        self.assertEqual((entry["null_control"], entry["tie_with"]), (False, None))
+        self.assertEqual((entry.pass_ci_low, entry.pass_ci_high), (low, high))
+        self.assertEqual((entry.k, entry.pass_at_k, entry.pass_hat_k), (3, pass_at_k(3, 2, 3), pass_hat_k(3, 2, 3)))
+        self.assertLessEqual(known(entry.cost_per_solved_ci_low), known(entry.cost_per_solved))
+        self.assertGreaterEqual(known(entry.cost_per_solved_ci_high), known(entry.cost_per_solved))
+        self.assertEqual((entry.null_control, entry.tie_with), (False, None))
 
     def test_existing_keys_keep_their_order(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True]), "auto")
-        self.assertEqual(list(entry)[:17], LEGACY_KEYS)
+        self.assertEqual([f.name for f in fields(entry)][:17], LEGACY_KEYS)
 
     def test_k_is_the_smallest_run_count_over_tasks(self) -> None:
         trials = pair_trials("h", "m", [True, False, True], task="a") + pair_trials("h", "m", [True], task="b")
         trials += pair_trials("x", "m", [True], task="a")  # another pair has no runs on task b
-        table = {e["harness"]: e for e in aggregate(trials, "auto")}
-        self.assertEqual((table["h"]["k"], table["x"]["k"]), (1, 1))
-        self.assertAlmostEqual(table["h"]["pass_at_k"], (2 / 3 + 1) / 2)
+        table = {e.harness: e for e in aggregate(trials, "auto")}
+        self.assertEqual((table["h"].k, table["x"].k), (1, 1))
+        self.assertAlmostEqual(table["h"].pass_at_k, (2 / 3 + 1) / 2)
 
     def test_unknown_cost_gives_no_interval_tie_or_frontier(self) -> None:
         trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.1])
         (entry,) = aggregate(trials, "auto")
         self.assertEqual(
-            (entry["cost_per_solved"], entry["cost_per_solved_ci_low"], entry["cost_per_solved_ci_high"]),
+            (entry.cost_per_solved, entry.cost_per_solved_ci_low, entry.cost_per_solved_ci_high),
             (None, None, None),
         )
-        self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
+        self.assertEqual((entry.tie_with, entry.pareto), (None, False))
 
     def test_partial_cost_is_kept_with_its_coverage_but_not_ranked(self) -> None:
         trials = pair_trials("h", "m", [True, True, True], [0.1, None, 0.3])
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual((entry["cost_known"], entry["runs"]), (2, 3))
-        self.assertAlmostEqual(entry["cost_partial"], 0.4)
-        self.assertEqual((entry["cost_total"], entry["cost_per_solved"], entry["cost_per_run"]), (None, None, None))
-        self.assertEqual((entry["tie_with"], entry["pareto"]), (None, False))
+        self.assertEqual((entry.cost_known, entry.runs), (2, 3))
+        self.assertAlmostEqual(known(entry.cost_partial), 0.4)
+        self.assertEqual((entry.cost_total, entry.cost_per_solved, entry.cost_per_run), (None, None, None))
+        self.assertEqual((entry.tie_with, entry.pareto), (None, False))
 
     def test_no_known_cost_has_no_partial_value(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True, True], [None, None]), "auto")
-        self.assertEqual((entry["cost_known"], entry["cost_partial"]), (0, None))
+        self.assertEqual((entry.cost_known, entry.cost_partial), (0, None))
 
     def test_full_cost_coverage_matches_the_total(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True, False], [0.1, 0.2]), "auto")
-        self.assertEqual(entry["cost_known"], 2)
-        self.assertAlmostEqual(entry["cost_partial"], entry["cost_total"])
+        self.assertEqual(entry.cost_known, 2)
+        self.assertAlmostEqual(known(entry.cost_partial), known(entry.cost_total))
 
     def test_the_report_labels_partial_cost_with_its_coverage(self) -> None:
         text = render(pair_trials("h", "m", [True, True, True], [0.1, None, 0.3]))
@@ -16314,36 +16367,36 @@ class StatisticsTests(unittest.TestCase):
 
     def test_zero_passes_have_infinite_cost_and_no_interval(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [False, False]), "auto")
-        self.assertEqual((entry["cost_per_solved"], entry["cost_per_solved_ci_low"]), (math.inf, None))
-        self.assertEqual(entry["tie_with"], None)
+        self.assertEqual((entry.cost_per_solved, entry.cost_per_solved_ci_low), (math.inf, None))
+        self.assertEqual(entry.tie_with, None)
 
     def test_overlapping_cost_intervals_tie_with_the_leader(self) -> None:
         trials = pair_trials("a", "m", [True] * 4, [0.10, 0.10, 0.12, 0.12])
         trials += pair_trials("b", "m", [True] * 4, [0.11, 0.11, 0.12, 0.12])
         table = aggregate(trials, "auto")
-        self.assertEqual([e["harness"] for e in table], ["a", "b"])
-        self.assertEqual([e["tie_with"] for e in table], [1, 1])
+        self.assertEqual([e.harness for e in table], ["a", "b"])
+        self.assertEqual([e.tie_with for e in table], [1, 1])
 
     def test_pareto_marks_pairs_no_other_pair_beats(self) -> None:
         trials = pair_trials("cheap", "m", [True, True], [0.1, 0.1]) + pair_trials(
             "dear", "m", [True, True], [0.2, 0.2]
         )
         trials += pair_trials("weak", "m", [True, False], [0.05, 0.05])
-        table = {e["harness"]: e["pareto"] for e in aggregate(trials, "auto")}
+        table = {e.harness: e.pareto for e in aggregate(trials, "auto")}
         self.assertEqual(table, {"cheap": True, "dear": False, "weak": True})
 
     def test_null_pairs_are_flagged_and_stay_off_the_frontier(self) -> None:
         trials = pair_trials("null", "none", [True], [0.0]) + pair_trials("h", "m", [True])
-        table = {e["harness"]: e for e in aggregate(trials, "auto", null_harnesses={"null"})}
-        self.assertEqual((table["null"]["null_control"], table["null"]["pareto"]), (True, False))
-        self.assertEqual((table["h"]["null_control"], table["h"]["pareto"]), (False, True))
+        table = {e.harness: e for e in aggregate(trials, "auto", null_harnesses={"null"})}
+        self.assertEqual((table["null"].null_control, table["null"].pareto), (True, False))
+        self.assertEqual((table["h"].null_control, table["h"].pareto), (False, True))
 
     def test_target_width_sets_the_repetitions_needed(self) -> None:
         trials = pair_trials("h", "m", [True, False])
         (wide,) = aggregate(trials, "auto", target_ci_width=0.4)
         (narrow,) = aggregate(trials, "auto", target_ci_width=0.1)
-        self.assertLess(wide["reps_needed"], narrow["reps_needed"])
-        self.assertEqual(narrow["reps_needed"], reps_for_ci_width(0.5, 0.1, 1))
+        self.assertLess(known(wide.reps_needed), known(narrow.reps_needed))
+        self.assertEqual(narrow.reps_needed, reps_for_ci_width(0.5, 0.1, 1))
 
 
 def render(trials: list[Any], null: tuple[str, ...] = (), **kwargs: Any) -> str:
@@ -16543,24 +16596,24 @@ class ToolCallStatisticsTests(unittest.TestCase):
 
     def test_averages_per_run_and_per_solved_task(self) -> None:
         (entry,) = aggregate(self.trials(4, 6, 8, passed=(True, False, True)), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (6.0, 9.0))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (6.0, 9.0))
 
     def test_one_unknown_trial_makes_the_pair_unknown_not_zero(self) -> None:
         (entry,) = aggregate(self.trials(4, None), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (None, None))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (None, None))
 
     def test_a_known_zero_stays_zero(self) -> None:
         (entry,) = aggregate(self.trials(0, 0), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (0.0, 0.0))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (0.0, 0.0))
 
     def test_nothing_solved_gives_infinite_per_solved(self) -> None:
         (entry,) = aggregate(self.trials(3, passed=(False,)), "auto")
-        self.assertEqual((entry["tool_calls_per_run"], entry["tool_calls_per_solved"]), (3.0, math.inf))
+        self.assertEqual((entry.tool_calls_per_run, entry.tool_calls_per_solved), (3.0, math.inf))
 
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
         self.assertEqual(
-            list(entry)[-7:],
+            [f.name for f in fields(entry)][-7:],
             [
                 "tool_calls_per_run",
                 "tool_calls_per_solved",
@@ -16665,22 +16718,22 @@ class ErrorTrialTests(unittest.TestCase):
         s = TrialStatus
         trials = self.make([s.PASSED] * 3 + [s.FAILED] + [s.ERROR] * 2)
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual((entry["runs"], entry["solved"], entry["pass_rate"], entry["errors"]), (4, 3, 0.75, 2))
-        self.assertAlmostEqual(entry["cost_total"], 0.4)
+        self.assertEqual((entry.runs, entry.solved, entry.pass_rate, entry.errors), (4, 3, 0.75, 2))
+        self.assertAlmostEqual(known(entry.cost_total), 0.4)
 
     def test_wasted_cost_sums_error_cost(self) -> None:
         s = TrialStatus
         (entry,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, 0.05]), "auto")
-        self.assertAlmostEqual(entry["wasted_cost"], 0.15)
+        self.assertAlmostEqual(known(entry.wasted_cost), 0.15)
         (unknown,) = aggregate(self.make([s.PASSED, s.ERROR, s.ERROR], [0.2, 0.10, None]), "auto")
-        self.assertIsNone(unknown["wasted_cost"])
+        self.assertIsNone(unknown.wasted_cost)
         (clean,) = aggregate(self.make([s.PASSED]), "auto")
-        self.assertEqual((clean["errors"], clean["wasted_cost"]), (0, 0.0))
+        self.assertEqual((clean.errors, clean.wasted_cost), (0, 0.0))
 
     def test_all_error_pair_is_listed_apart(self) -> None:
         s = TrialStatus
         trials = self.make([s.ERROR, s.ERROR]) + self.make([s.PASSED], harness="ok")
-        self.assertEqual([e["harness"] for e in aggregate(trials, "auto")], ["ok"])
+        self.assertEqual([e.harness for e in aggregate(trials, "auto")], ["ok"])
         self.assertEqual(unscored_pairs(trials), [("h", "m", 2)])
         md = render_markdown(aggregate(trials, "auto"), trials, "auto", NOW)
         self.assertIn("## No scored trials", md)
@@ -16766,19 +16819,19 @@ class NoiseColumnTests(unittest.TestCase):
             for rep, status in ((1, TrialStatus.PASSED), (2, TrialStatus.TIMEOUT)):
                 out.append(trial(target=target(harness="h", model="m"), task_id=f"t{i}", rep=rep, status=status))
         (entry,) = aggregate(out, "auto")
-        self.assertIsNone(entry["rerun_disagreement"])
+        self.assertIsNone(entry.rerun_disagreement)
 
     def test_report_has_noise_column(self) -> None:
         trials = self.trials(2, 4)
         (entry,) = aggregate(trials, "auto")
-        self.assertEqual(entry["rerun_disagreement"], 0.2)
+        self.assertEqual(entry.rerun_disagreement, 0.2)
         md = render_markdown([entry], trials, "auto", NOW)
         self.assertIn("| Errors | Wasted cost | Noise |", md)
         row = next(line for line in md.splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| 20% |"), row)
         one = self.trials(1, 0)
         (entry,) = aggregate(one, "auto")
-        self.assertIsNone(entry["rerun_disagreement"])
+        self.assertIsNone(entry.rerun_disagreement)
         row = next(line for line in render_markdown([entry], one, "auto", NOW).splitlines() if line.startswith("| 1 |"))
         self.assertTrue(row.endswith("| - |"), row)
 
