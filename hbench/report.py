@@ -18,6 +18,7 @@ from hbench.stats import (
     mean_over_tasks,
     pareto_front,
     pass_at_k,
+    percentile,
     pass_hat_k,
     reps_for_ci_width,
     rerun_disagreement,
@@ -136,6 +137,8 @@ class TargetSummary:
     rerun_disagreement: float | None
     cost_known: int
     cost_partial: float | None
+    latency_p50_s: float
+    latency_p95_s: float
 
 
 def _pair_entry(
@@ -165,6 +168,7 @@ def _pair_entry(
     pass_low, pass_high = wilson_interval(solved, n)
     cost_ci = _cost_interval(harness, model, trials, costs)
     wasted = [t.usage.costs.pick(source)[0] for t in errored]
+    latencies = [t.latency_s for t in trials]
     return TargetSummary(
         harness=harness,
         model=model,
@@ -181,7 +185,7 @@ def _pair_entry(
         cost_per_solved=(cost / solved if solved else math.inf) if cost is not None else None,
         cost_per_1m_tokens=cost / tokens * 1e6 if cost is not None and tokens else None,
         avg_turns=sum(t.usage.turns for t in trials) / n,
-        avg_wall_s=sum(t.latency_s for t in trials) / n,
+        avg_wall_s=sum(latencies) / n,
         parse_failures=sum(1 for t in trials if not t.usage.parsed),
         pass_ci_low=pass_low,
         pass_ci_high=pass_high,
@@ -201,6 +205,8 @@ def _pair_entry(
         rerun_disagreement=_rerun_disagreement(trials),
         cost_known=len(known_costs),
         cost_partial=sum(known_costs) if known_costs else None,
+        latency_p50_s=percentile(latencies, 0.5),
+        latency_p95_s=percentile(latencies, 0.95),
     )
 
 
@@ -282,11 +288,11 @@ def write_csv(table: Sequence[TargetSummary], path: Path) -> None:
 
 _HEAD = (
     "| # | Harness | Model | Solved | Pass rate | Cost/solved | Cost/run "
-    "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) "
+    "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) | p50 (s) | p95 (s) "
     "| Cost source | Pass 95% CI | pass@k | pass^k | Cost/solved 95% CI | Tie | Pareto "
     "| Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |"
 )
-_COLUMNS = 25
+_COLUMNS = 27
 
 
 def _range(low: float | None, high: float | None, fmt: Callable[[float], str], unit: str = "") -> str:
@@ -306,7 +312,7 @@ def _table_line(i: int, t: TargetSummary) -> str:
         f"| {t.pass_rate:.0%} | {fmt_money(t.cost_per_solved)} | {fmt_money(t.cost_per_run)} "
         f"| {fmt_money(t.cost_per_1m_tokens)} | {fmt_int(t.tokens_per_solved)} "
         f"| {fmt_int(t.tokens_per_run)} | {t.cache_hit:.0%} | {t.avg_turns:.1f} "
-        f"| {t.avg_wall_s:.0f} | {_cost_source_cell(t)} "
+        f"| {t.avg_wall_s:.0f} | {t.latency_p50_s:.0f} | {t.latency_p95_s:.0f} | {_cost_source_cell(t)} "
         f"| {_range(t.pass_ci_low, t.pass_ci_high, lambda v: f'{v * 100:.0f}', '%')} "
         f"| {t.pass_at_k:.0%} (k={t.k}) | {t.pass_hat_k:.0%} (k={t.k}) "
         f"| {_range(t.cost_per_solved_ci_low, t.cost_per_solved_ci_high, fmt_money)} "

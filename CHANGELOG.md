@@ -19,6 +19,7 @@ First versioned state of the project. It is verified offline, with fake agents a
 - `compare`, `recommend`, the target file and the CI `gate`.
 - An `error` trial status with a termination reason, and a rerun noise baseline.
 - Cost coverage in the report for pairs where only some costs are known.
+- Latency p50 and p95 in `summary.md` (columns after `Time (s)`) and in `summary.csv` (`latency_p50_s`, `latency_p95_s`, appended at the end).
 
 ### Changed
 

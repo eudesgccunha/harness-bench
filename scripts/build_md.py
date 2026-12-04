@@ -304,6 +304,7 @@ Besides the cost and token columns, the main table of `summary.md` shows how sur
 
 | Column or section | Meaning |
 |---|---|
+| `Time (s)`, `p50 (s)`, `p95 (s)` | Mean, median and 95th percentile of the trial latency (nearest rank, so always a measured value). Trials with status `error` are left out. With fewer than 20 trials p95 is the slowest one. |
 | `Pass 95% CI` | Wilson score interval of the pass rate. |
 | `pass@k` | Chance that at least one of k runs of a task passes (capability), averaged over tasks. k is the smallest number of runs any task has for the pair, shown as `(k=3)`. With k = 1 it equals the pass rate. |
 | `pass^k` | Chance that all k runs pass (consistency), averaged over tasks. |

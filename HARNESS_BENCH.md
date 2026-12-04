@@ -131,6 +131,7 @@ Besides the cost and token columns, the main table of `summary.md` shows how sur
 
 | Column or section | Meaning |
 |---|---|
+| `Time (s)`, `p50 (s)`, `p95 (s)` | Mean, median and 95th percentile of the trial latency (nearest rank, so always a measured value). Trials with status `error` are left out. With fewer than 20 trials p95 is the slowest one. |
 | `Pass 95% CI` | Wilson score interval of the pass rate. |
 | `pass@k` | Chance that at least one of k runs of a task passes (capability), averaged over tasks. k is the smallest number of runs any task has for the pair, shown as `(k=3)`. With k = 1 it equals the pass rate. |
 | `pass^k` | Chance that all k runs pass (consistency), averaged over tasks. |
@@ -6698,6 +6699,14 @@ def bootstrap_ratio_ci(
     return stats[int(tail * n_boot)], stats[min(n_boot - 1, int((1 - tail) * n_boot))]
 
 
+def percentile(values: Sequence[float], level: float) -> float:
+    """Nearest-rank percentile: the smallest value with at least `level` of the values at or below it. It is always
+    one of the values, so a small sample is not interpolated into a latency that never happened."""
+    if not values or not 0 <= level <= 1:
+        raise ValueError(f"need values and a level from 0 to 1, got {len(values)} value(s) and {level}")
+    return sorted(values)[max(math.ceil(level * len(values) - 1e-9), 1) - 1]
+
+
 def mcnemar_exact(b: int, c: int) -> float:
     """Two-sided exact McNemar p-value for `b` and `c` discordant pairs."""
     n = b + c
@@ -6815,6 +6824,7 @@ from hbench.stats import (
     mean_over_tasks,
     pareto_front,
     pass_at_k,
+    percentile,
     pass_hat_k,
     reps_for_ci_width,
     rerun_disagreement,
@@ -6933,6 +6943,8 @@ class TargetSummary:
     rerun_disagreement: float | None
     cost_known: int
     cost_partial: float | None
+    latency_p50_s: float
+    latency_p95_s: float
 
 
 def _pair_entry(
@@ -6962,6 +6974,7 @@ def _pair_entry(
     pass_low, pass_high = wilson_interval(solved, n)
     cost_ci = _cost_interval(harness, model, trials, costs)
     wasted = [t.usage.costs.pick(source)[0] for t in errored]
+    latencies = [t.latency_s for t in trials]
     return TargetSummary(
         harness=harness,
         model=model,
@@ -6978,7 +6991,7 @@ def _pair_entry(
         cost_per_solved=(cost / solved if solved else math.inf) if cost is not None else None,
         cost_per_1m_tokens=cost / tokens * 1e6 if cost is not None and tokens else None,
         avg_turns=sum(t.usage.turns for t in trials) / n,
-        avg_wall_s=sum(t.latency_s for t in trials) / n,
+        avg_wall_s=sum(latencies) / n,
         parse_failures=sum(1 for t in trials if not t.usage.parsed),
         pass_ci_low=pass_low,
         pass_ci_high=pass_high,
@@ -6998,6 +7011,8 @@ def _pair_entry(
         rerun_disagreement=_rerun_disagreement(trials),
         cost_known=len(known_costs),
         cost_partial=sum(known_costs) if known_costs else None,
+        latency_p50_s=percentile(latencies, 0.5),
+        latency_p95_s=percentile(latencies, 0.95),
     )
 
 
@@ -7079,11 +7094,11 @@ def write_csv(table: Sequence[TargetSummary], path: Path) -> None:
 
 _HEAD = (
     "| # | Harness | Model | Solved | Pass rate | Cost/solved | Cost/run "
-    "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) "
+    "| Cost/1M tokens | Tokens/solved | Tokens/run | Cache hit | Turns | Time (s) | p50 (s) | p95 (s) "
     "| Cost source | Pass 95% CI | pass@k | pass^k | Cost/solved 95% CI | Tie | Pareto "
     "| Tool calls/run | Tool calls/solved | Errors | Wasted cost | Noise |"
 )
-_COLUMNS = 25
+_COLUMNS = 27
 
 
 def _range(low: float | None, high: float | None, fmt: Callable[[float], str], unit: str = "") -> str:
@@ -7103,7 +7118,7 @@ def _table_line(i: int, t: TargetSummary) -> str:
         f"| {t.pass_rate:.0%} | {fmt_money(t.cost_per_solved)} | {fmt_money(t.cost_per_run)} "
         f"| {fmt_money(t.cost_per_1m_tokens)} | {fmt_int(t.tokens_per_solved)} "
         f"| {fmt_int(t.tokens_per_run)} | {t.cache_hit:.0%} | {t.avg_turns:.1f} "
-        f"| {t.avg_wall_s:.0f} | {_cost_source_cell(t)} "
+        f"| {t.avg_wall_s:.0f} | {t.latency_p50_s:.0f} | {t.latency_p95_s:.0f} | {_cost_source_cell(t)} "
         f"| {_range(t.pass_ci_low, t.pass_ci_high, lambda v: f'{v * 100:.0f}', '%')} "
         f"| {t.pass_at_k:.0%} (k={t.k}) | {t.pass_hat_k:.0%} (k={t.k}) "
         f"| {_range(t.cost_per_solved_ci_low, t.cost_per_solved_ci_high, fmt_money)} "
@@ -16132,6 +16147,7 @@ from hbench.stats import (
     mcnemar_exact,
     mean_over_tasks,
     pareto_front,
+    percentile,
     pass_at_k,
     pass_hat_k,
     reps_for_ci_width,
@@ -16229,6 +16245,23 @@ class McNemarTests(unittest.TestCase):
         self.assertEqual(mcnemar_exact(0, 6), 0.03125)
         self.assertEqual(mcnemar_exact(3, 3), 1.0)
         self.assertEqual(mcnemar_exact(0, 0), 1.0)
+
+
+class PercentileTests(unittest.TestCase):
+    def test_the_nearest_rank_is_always_one_of_the_values(self) -> None:
+        values = [40.0, 10.0, 30.0, 20.0]
+        self.assertEqual((percentile(values, 0.5), percentile(values, 0.95)), (20.0, 40.0))
+
+    def test_p95_of_twenty_values_leaves_one_above(self) -> None:
+        self.assertEqual(percentile([float(n) for n in range(1, 21)], 0.95), 19.0)
+
+    def test_one_value_is_every_percentile(self) -> None:
+        self.assertEqual((percentile([7.0], 0.0), percentile([7.0], 1.0)), (7.0, 7.0))
+
+    def test_no_value_or_a_level_outside_zero_to_one_is_refused(self) -> None:
+        for values, level in (([], 0.5), ([1.0], 1.5), ([1.0], -0.1)):
+            with self.subTest(values=values, level=level), self.assertRaises(ValueError):
+                percentile(values, level)
 
 
 class ParetoTests(unittest.TestCase):
@@ -16447,6 +16480,12 @@ def pair_trials(
 
 
 class StatisticsTests(unittest.TestCase):
+    def test_latency_percentiles_come_from_the_trials_of_the_pair(self) -> None:
+        rows = [fixtures.run_row(rep=i, wall_s=float(w)) for i, w in enumerate((5, 100, 7, 6), 1)]
+        (entry,) = aggregate(trials_from_rows(rows), "auto")
+        self.assertEqual((entry.latency_p50_s, entry.latency_p95_s), (6.0, 100.0))
+        self.assertIn("| 30 | 6 | 100 |", render(trials_from_rows(rows)))
+
     def test_three_reps_get_interval_and_pass_estimators(self) -> None:
         (entry,) = aggregate(pair_trials("h", "m", [True, True, False]), "auto")
         low, high = wilson_interval(2, 3)
@@ -16745,7 +16784,7 @@ class ToolCallStatisticsTests(unittest.TestCase):
     def test_the_new_keys_come_last(self) -> None:
         (entry,) = aggregate(self.trials(1), "auto")
         self.assertEqual(
-            [f.name for f in fields(entry)][-7:],
+            [f.name for f in fields(entry)][-9:],
             [
                 "tool_calls_per_run",
                 "tool_calls_per_solved",
@@ -16754,6 +16793,8 @@ class ToolCallStatisticsTests(unittest.TestCase):
                 "rerun_disagreement",
                 "cost_known",
                 "cost_partial",
+                "latency_p50_s",
+                "latency_p95_s",
             ],
         )
 
@@ -16972,10 +17013,10 @@ class NoiseColumnTests(unittest.TestCase):
         write_csv(aggregate(self.trials(2, 4), "auto"), path)
         header, row = path.read_text().splitlines()
         columns = header.split(",")
-        self.assertEqual(columns[-5:-2], ["errors", "wasted_cost", "rerun_disagreement"])
-        self.assertEqual(row.split(",")[-3], "0.2")
+        self.assertEqual(columns[-7:-4], ["errors", "wasted_cost", "rerun_disagreement"])
+        self.assertEqual(row.split(",")[-5], "0.2")
         write_csv(aggregate(self.trials(1, 0), "auto"), path)
-        self.assertEqual(path.read_text().splitlines()[1].split(",")[-3], "")
+        self.assertEqual(path.read_text().splitlines()[1].split(",")[-5], "")
 
 
 if __name__ == "__main__":
